@@ -1,0 +1,33 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+
+# Sanitizers / profiling / temp files
+*.profraw
+*.profdata
+*.dSYM/
+*.o
+*.a
+*.so
+*.dylib
+*.tmp
+*.shm
+nvme_tier_*/
+
+# Python & IDE
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+
+# Model weights / large binary blobs
+.models/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
