@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -72,6 +73,17 @@ class LockFreeSpscRing {
  public:
   static constexpr size_t kMask = CapacityPow2 - 1;
 
+  LockFreeSpscRing() : slots_(std::make_unique<T[]>(CapacityPow2)) {
+    // Prefault ring buffer pages once at initialization so the serving hot
+    // path never incurs OS minor page faults on first wrap-around.
+    constexpr size_t kPageStride = std::max<size_t>(1, 4096 / sizeof(T));
+    for (size_t i = 0; i < CapacityPow2; i += kPageStride) {
+      slots_[i] = T{};
+    }
+  }
+  LockFreeSpscRing(const LockFreeSpscRing&) = delete;
+  LockFreeSpscRing& operator=(const LockFreeSpscRing&) = delete;
+
   bool try_push(const T& item) noexcept {
     const uint64_t head = head_.load(std::memory_order_relaxed);
     if (head - cached_tail_ >= CapacityPow2) {
@@ -120,7 +132,7 @@ class LockFreeSpscRing {
   alignas(64) std::atomic<uint64_t> tail_{0};
   alignas(64) uint64_t cached_head_{0};
   alignas(64) std::atomic<uint64_t> dropped_{0};
-  alignas(64) std::array<T, CapacityPow2> slots_{};
+  std::unique_ptr<T[]> slots_;
 };
 
 // ============================================================================
@@ -227,6 +239,7 @@ class LineageSidecarCollector {
 
   SidecarCollectorConfig cfg_;
   int listen_fd_ = -1;
+  int kq_fd_ = -1;
   int wakeup_pipe_[2] = {-1, -1};
   std::atomic<bool> running_{false};
   std::thread reactor_thread_;
@@ -242,6 +255,11 @@ class LineageSidecarCollector {
 // ============================================================================
 // Hot-Path Lock-Free Telemetry Emitter -> AF_UNIX Background Shipper
 // ============================================================================
+// Thread-safety contract: `emit()` is backed by a lock-free SPSC ring and MUST
+// be called from a single producer thread per TelemetrySidecarClient instance.
+// Multi-threaded servers instantiate one TelemetrySidecarClient per worker
+// thread; all clients multiplex concurrently over AF_UNIX onto one shared
+// LineageSidecarCollector.
 class TelemetrySidecarClient {
  public:
   explicit TelemetrySidecarClient(std::string socket_path);

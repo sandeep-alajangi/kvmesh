@@ -208,8 +208,75 @@ KVMESH_TEST(stale_index_ttl_and_false_positive_graceful_fallback) {
   router.report_stale_prefix_miss(/*worker_id=*/1, blocks);
   auto d_after_miss = router.route(fresh_req, workers);
   KVMESH_CHECK_EQ(d_after_miss.selected_worker_id, 2u);
-  KVMESH_CHECK(d_after_miss.stale_fallback_used);
+  // Once invalidated and pruned, subsequent lookup is a clean miss (not a TTL-stale hit).
+  KVMESH_CHECK(!d_after_miss.stale_fallback_used);
+  KVMESH_CHECK(router.stale_fallbacks() >= 2ULL);
   KVMESH_CHECK_EQ(dir.stats().false_positive_evictions, 1ULL);
+}
+
+KVMESH_TEST(radix_causal_prefix_hole_and_subtree_invalidation) {
+  RadixDirectoryConfig dcfg{};
+  dcfg.block_size_tokens = 16;
+  dcfg.entry_ttl_ms = 5000;
+  DistributedRadixDirectory dir(dcfg);
+
+  // Build 4-block prefix [B0, B1, B2, B3] (64 tokens).
+  auto toks = make_prompt_tokens(64, 0, /*prefix_id=*/55, /*turn_id=*/0);
+  auto blocks = compute_prefix_block_hashes(toks, 16);
+  KVMESH_CHECK_EQ(blocks.size(), 4u);
+
+  // 1. Monotonic timestamp guard: out-of-order stale gossip (t=500 after t=2000)
+  // must NOT regress timestamp and prematurely expire the prefix.
+  dir.insert_prefix(/*worker_id=*/1, blocks, /*now_ms=*/2000);
+  dir.insert_prefix(/*worker_id=*/1, blocks, /*now_ms=*/500);
+  auto m_mono = dir.lookup_matches(blocks, /*now_ms=*/6500);  // 6500-2000=4500 <= 5000!
+  KVMESH_CHECK_EQ(m_mono.size(), 1u);
+  KVMESH_CHECK_EQ(m_mono[0].matched_tokens, 64u);
+
+  // 2. Partial subtree eviction from depth=2 preserves intact ancestors [B0, B1]
+  // (32 tokens) while pruning orphaned tail nodes [B2, B3] from active_nodes!
+  const size_t nodes_before = dir.stats().active_nodes;
+  dir.invalidate_prefix(/*worker_id=*/1, blocks, /*evicted_from_depth=*/2);
+  KVMESH_CHECK(dir.stats().active_nodes < nodes_before);
+  auto m_partial = dir.lookup_matches(blocks, /*now_ms=*/6500);
+  KVMESH_CHECK_EQ(m_partial.size(), 1u);
+  KVMESH_CHECK_EQ(m_partial[0].matched_blocks, 2u);
+  KVMESH_CHECK_EQ(m_partial[0].matched_tokens, 32u);
+
+  // 3. Causal prefix hole: if a worker only holds blocks starting after an
+  // expired ancestor, lookup_matches MUST stop at the first expired/missing block.
+  dir.insert_prefix(/*worker_id=*/2, std::span<const uint64_t>(blocks.data(), 2), /*now_ms=*/1000);
+  // At t=6500, worker 2's B0/B1 are expired (age=5500 > 5000); had_stale_entry must be true.
+  bool saw_stale = false;
+  auto m_hole = dir.lookup_matches(blocks, /*now_ms=*/6500, &saw_stale);
+  KVMESH_CHECK(saw_stale);
+  KVMESH_CHECK_EQ(m_hole.size(), 1u);  // Only worker 1 remains valid
+  KVMESH_CHECK_EQ(m_hole[0].worker_id, 1u);
+
+  // 4. Clean cold miss on unseen prompt does NOT set stale_fallback_used, and
+  // prompt_tokens == 0 defaults to block_hashes.size() * block_size.
+  PrefixLocalityRouter router(dir);
+  auto workers = make_workers(4);
+  auto unseen = compute_prefix_block_hashes(make_prompt_tokens(64, 0, 999, 0), 16);
+  RoutingRequest cold_req{};
+  cold_req.request_id = 500;
+  cold_req.prefix_block_hashes = unseen;
+  cold_req.prompt_tokens = 0;  // Default to 4 * 16 = 64
+  cold_req.now_ms = 6500;
+  cold_req.target_role = WorkerRole::kPrefill;
+  const auto d_cold = router.route(cold_req, workers);
+  KVMESH_CHECK(d_cold.valid);
+  KVMESH_CHECK(!d_cold.stale_fallback_used);
+
+  RoutingRequest zero_tok_hit{};
+  zero_tok_hit.request_id = 501;
+  zero_tok_hit.prefix_block_hashes = blocks;
+  zero_tok_hit.prompt_tokens = 0;  // Should still recognize worker 1's 32-token hit!
+  zero_tok_hit.now_ms = 6500;
+  zero_tok_hit.target_role = WorkerRole::kPrefill;
+  const auto d_zero = router.route(zero_tok_hit, workers);
+  KVMESH_CHECK_EQ(d_zero.selected_worker_id, 1u);
+  KVMESH_CHECK_EQ(d_zero.matched_prefix_tokens, 32u);
 }
 
 KVMESH_TEST(p2c_and_multithreaded_directory_tsan_stress) {

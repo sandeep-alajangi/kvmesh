@@ -91,11 +91,30 @@ void TransferBackpressureMonitor::on_enqueue(uint64_t bytes) noexcept {
 }
 
 void TransferBackpressureMonitor::on_complete(uint64_t bytes,
-                                              double transfer_seconds) noexcept {
-  pending_chunks_.fetch_sub(1, std::memory_order_acq_rel);
-  pending_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
-  total_chunks_transferred_.fetch_add(1, std::memory_order_relaxed);
+                                              double transfer_seconds,
+                                              bool ok) noexcept {
+  // Saturating decrements prevent unsigned underflow on error/cleanup paths.
+  uint32_t prev_c = pending_chunks_.load(std::memory_order_acquire);
+  while (prev_c > 0 &&
+         !pending_chunks_.compare_exchange_weak(prev_c, prev_c - 1,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+  }
+  uint64_t prev_b = pending_bytes_.load(std::memory_order_acquire);
+  while (prev_b > 0) {
+    const uint64_t next_b = (prev_b > bytes) ? (prev_b - bytes) : 0ULL;
+    if (pending_bytes_.compare_exchange_weak(prev_b, next_b,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed)) {
+      break;
+    }
+  }
 
+  if (!ok) {
+    return;
+  }
+
+  total_chunks_transferred_.fetch_add(1, std::memory_order_relaxed);
   if (bytes > 0 && transfer_seconds > 1e-9) {
     const double sample_gbps = (static_cast<double>(bytes) / transfer_seconds) / 1e9;
     const double clamped = std::clamp(sample_gbps, 1e-4, 1000.0);
@@ -129,11 +148,11 @@ FallbackReason TransferBackpressureMonitor::evaluate_admission(
     return FallbackReason::kQueueHighWatermark;
   }
 
-  // Pipelined transfer overlaps up to (N_L - 1) layers behind prefill compute,
-  // so the lower bound on total TTFT is max(prefill, queue_drain + transfer).
-  const double est_xfer_ms = estimated_transfer_ms(total_request_kv_bytes);
-  const double est_queue_drain_ms = estimated_transfer_ms(0);
-  const double est_ttft_ms = std::max(estimated_prefill_ms, est_queue_drain_ms + est_xfer_ms);
+  // Pipelined transfer overlaps up to (N_L - 1) layers behind prefill compute.
+  // Note: estimated_transfer_ms(total_request_kv_bytes) ALREADY includes
+  // pending_bytes_ + total_request_kv_bytes (queue drain + new request bytes).
+  const double est_drain_and_xfer_ms = estimated_transfer_ms(total_request_kv_bytes);
+  const double est_ttft_ms = std::max(estimated_prefill_ms, est_drain_and_xfer_ms);
   if (ttft_budget_ms > 0.0 && est_ttft_ms > ttft_budget_ms * cfg_.budget_headroom_ratio) {
     return FallbackReason::kTtftBudgetExceeded;
   }
@@ -207,7 +226,8 @@ void PipelinedTransferEngine::transfer_worker_loop() {
     const double send_ns =
         std::chrono::duration<double, std::nano>(t1 - t0).count();
 
-    monitor_.on_complete(job.kv_payload.size(), send_ns * 1e-9);
+    monitor_.on_complete(job.kv_payload.size(), send_ns * 1e-9,
+                         /*ok=*/st == TransportStatus::kOk);
 
     // Return payload buffer to reusable pool to avoid steady-state malloc churn.
     {
@@ -224,8 +244,11 @@ void PipelinedTransferEngine::transfer_worker_loop() {
         job.completion->cumulative_send_ns += send_ns;
         if (st == TransportStatus::kOk) {
           job.completion->transferred += 1;
-        } else if (job.completion->error_status == TransportStatus::kOk) {
-          job.completion->error_status = st;
+        } else {
+          job.completion->failed.store(true, std::memory_order_release);
+          if (job.completion->error_status == TransportStatus::kOk) {
+            job.completion->error_status = st;
+          }
         }
         if (job.completion->remaining > 0) {
           job.completion->remaining -= 1;
@@ -324,7 +347,7 @@ TransferExecutionReport PipelinedTransferEngine::execute_bulk(
         transport_.send_chunk(meta, all_layers[l], spec.send_timeout);
     const auto s1 = std::chrono::steady_clock::now();
     const double sns = std::chrono::duration<double, std::nano>(s1 - s0).count();
-    monitor_.on_complete(layer_bytes, sns * 1e-9);
+    monitor_.on_complete(layer_bytes, sns * 1e-9, /*ok=*/st == TransportStatus::kOk);
     send_ns_total += sns;
 
     if (st != TransportStatus::kOk) {
@@ -370,6 +393,12 @@ TransferExecutionReport PipelinedTransferEngine::execute_pipelined(
   // Overlap: as soon as layer l finishes compute, enqueue it to the background
   // transfer thread while the prefill thread immediately begins layer l + 1.
   for (uint32_t l = 0; l < num_layers; ++l) {
+    if (completion.failed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> clock(completion.mu);
+      completion.remaining -= (num_layers - l);
+      break;
+    }
+
     std::vector<uint8_t> layer_buf;
     {
       std::lock_guard<std::mutex> lock(queue_mu_);
@@ -455,8 +484,9 @@ TransferExecutionReport PipelinedTransferEngine::execute_pipelined(
 // ============================================================================
 // DecodeTransferReceiver
 // ============================================================================
-DecodeTransferReceiver::DecodeTransferReceiver(IKvTransport& transport)
-    : transport_(transport) {}
+DecodeTransferReceiver::DecodeTransferReceiver(IKvTransport& transport,
+                                               size_t max_buffered_packets)
+    : transport_(transport), max_buffered_packets_(std::max<size_t>(max_buffered_packets, 16)) {}
 
 TransportStatus DecodeTransferReceiver::receive_request(
     uint64_t request_id,
@@ -467,6 +497,35 @@ TransportStatus DecodeTransferReceiver::receive_request(
   out_kv.request_id = request_id;
   out_kv.expected_layers = expected_layers;
   out_kv.layer_blobs.resize(expected_layers);
+  std::vector<uint8_t> seen(expected_layers, 0);
+
+  auto consume_packet = [&](KvChunkPacket&& pkt) {
+    if (pkt.meta.layer_id >= expected_layers) {
+      return;
+    }
+    if (seen[pkt.meta.layer_id] == 0) {
+      seen[pkt.meta.layer_id] = 1;
+      out_kv.total_bytes += pkt.kv_data.size();
+      out_kv.layer_blobs[pkt.meta.layer_id] = std::move(pkt.kv_data);
+      out_kv.received_layers += 1;
+    }
+  };
+
+  // First drain any already-buffered packets belonging to `request_id`.
+  if (auto it = buffered_by_req_.find(request_id); it != buffered_by_req_.end()) {
+    auto& dq = it->second;
+    while (!dq.empty() && out_kv.received_layers < expected_layers) {
+      KvChunkPacket pkt = std::move(dq.front());
+      dq.pop_front();
+      if (total_buffered_ > 0) {
+        --total_buffered_;
+      }
+      consume_packet(std::move(pkt));
+    }
+    if (dq.empty()) {
+      buffered_by_req_.erase(it);
+    }
+  }
 
   while (out_kv.received_layers < expected_layers) {
     KvChunkPacket pkt{};
@@ -474,13 +533,12 @@ TransportStatus DecodeTransferReceiver::receive_request(
     if (st != TransportStatus::kOk) {
       return st;
     }
-    if (pkt.meta.request_id != request_id || pkt.meta.layer_id >= expected_layers) {
-      continue;
-    }
-    if (out_kv.layer_blobs[pkt.meta.layer_id].empty()) {
-      out_kv.total_bytes += pkt.kv_data.size();
-      out_kv.layer_blobs[pkt.meta.layer_id] = std::move(pkt.kv_data);
-      out_kv.received_layers += 1;
+    if (pkt.meta.request_id == request_id) {
+      consume_packet(std::move(pkt));
+    } else if (total_buffered_ < max_buffered_packets_) {
+      // Buffer interleaved chunks belonging to concurrent request_ids.
+      buffered_by_req_[pkt.meta.request_id].push_back(std::move(pkt));
+      ++total_buffered_;
     }
   }
   return TransportStatus::kOk;

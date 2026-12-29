@@ -182,6 +182,7 @@ class TieredKvStore {
 
   struct Tier2SlotMeta {
     uint64_t slot_index = 0;
+    uint64_t generation = 0;
     size_t logical_size = 0;
     uint32_t crc32 = 0;
   };
@@ -214,7 +215,7 @@ class TieredKvStore {
   void unpin_nvme_slot_locked(uint64_t slot_index);
   void enforce_tier0_watermark_locked();
   void enforce_tier1_watermark_locked();
-  void enforce_tier2_capacity_locked();
+  void enforce_tier2_capacity_locked(size_t incoming_bytes);
   bool write_to_nvme_locked(uint64_t key, const AlignedBuffer& buf);
   bool read_from_nvme_slot(const Tier2SlotMeta& meta, AlignedBuffer& out_buf);
   void prefetch_worker_loop();
@@ -226,6 +227,7 @@ class TieredKvStore {
   std::filesystem::path nvme_file_path_;
   int nvme_fd_ = -1;
   uint64_t next_nvme_slot_ = 0;
+  uint64_t next_nvme_generation_ = 1;
   std::vector<uint64_t> free_nvme_slots_;
   std::unordered_map<uint64_t, NvmeSlotPin> nvme_slot_pins_;
 

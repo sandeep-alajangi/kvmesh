@@ -180,23 +180,41 @@ bool LineageSidecarCollector::start() {
   (void)set_nonblocking_fd(wakeup_pipe_[0]);
   (void)set_nonblocking_fd(wakeup_pipe_[1]);
 
+#if KVMESH_SC_USE_KQUEUE
+  // Allocate kqueue synchronously in start() so creation failure reports cleanly.
+  kq_fd_ = ::kqueue();
+  if (kq_fd_ < 0) {
+    ::close(wakeup_pipe_[0]);
+    ::close(wakeup_pipe_[1]);
+    wakeup_pipe_[0] = wakeup_pipe_[1] = -1;
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    ::unlink(cfg_.socket_path.c_str());
+    return false;
+  }
+#endif
+
   running_.store(true, std::memory_order_release);
   reactor_thread_ = std::thread([this]() { reactor_loop(); });
   return true;
 }
 
 void LineageSidecarCollector::stop() {
-  const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-  if (was_running) {
-    if (wakeup_pipe_[1] >= 0) {
-      const uint8_t b = 1;
-      (void)::write(wakeup_pipe_[1], &b, 1);
-    }
-    if (reactor_thread_.joinable()) {
-      reactor_thread_.join();
-    }
+  running_.store(false, std::memory_order_release);
+  if (wakeup_pipe_[1] >= 0) {
+    const uint8_t b = 1;
+    (void)::write(wakeup_pipe_[1], &b, 1);
+  }
+  // Always join unconditionally so even if reactor_loop() exited early we
+  // never trigger std::terminate() from ~std::thread().
+  if (reactor_thread_.joinable()) {
+    reactor_thread_.join();
   }
   clients_.clear();
+  if (kq_fd_ >= 0) {
+    ::close(kq_fd_);
+    kq_fd_ = -1;
+  }
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
@@ -379,7 +397,7 @@ void LineageSidecarCollector::read_client(int client_fd, int kq_fd) {
 
 void LineageSidecarCollector::reactor_loop() {
 #if KVMESH_SC_USE_KQUEUE
-  const int kq = ::kqueue();
+  const int kq = kq_fd_;
   if (kq < 0) {
     running_.store(false, std::memory_order_release);
     return;
@@ -415,7 +433,6 @@ void LineageSidecarCollector::reactor_loop() {
       }
     }
   }
-  ::close(kq);
 #else
   while (running_.load(std::memory_order_acquire)) {
     std::vector<struct pollfd> pfds;
@@ -580,6 +597,12 @@ bool TelemetrySidecarClient::start() {
   int one = 1;
   (void)::setsockopt(sock_fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+  // Bounded send timeout guarantees a wedged/stalled out-of-process sidecar
+  // can never hang the shipper thread or flush_and_stop() indefinitely.
+  struct timeval snd_tv {};
+  snd_tv.tv_sec = 0;
+  snd_tv.tv_usec = 100 * 1000;  // 100 ms
+  (void)::setsockopt(sock_fd_, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
   struct sockaddr_un addr {};
   addr.sun_family = AF_UNIX;
@@ -644,23 +667,33 @@ bool TelemetrySidecarClient::send_batch_fd(int fd, std::span<const LineageEvent>
 
 void TelemetrySidecarClient::shipper_loop() {
   std::vector<LineageEvent> batch(512);
+  bool socket_broken = false;
   while (true) {
     const size_t n = ring_.pop_batch(batch.data(), batch.size());
     if (n > 0) {
-      if (send_batch_fd(sock_fd_, std::span<const LineageEvent>(batch.data(), n))) {
-        shipped_.fetch_add(n, std::memory_order_relaxed);
+      if (!socket_broken) {
+        if (send_batch_fd(sock_fd_, std::span<const LineageEvent>(batch.data(), n))) {
+          shipped_.fetch_add(n, std::memory_order_relaxed);
+        } else {
+          // Stop attempting blocking writes if sidecar timed out or disconnected.
+          socket_broken = true;
+        }
       }
       continue;
     }
     if (stop_requested_.load(std::memory_order_acquire)) {
-      // Final drain pass after stop signal.
-      while (true) {
-        const size_t rem = ring_.pop_batch(batch.data(), batch.size());
-        if (rem == 0) {
-          break;
-        }
-        if (send_batch_fd(sock_fd_, std::span<const LineageEvent>(batch.data(), rem))) {
-          shipped_.fetch_add(rem, std::memory_order_relaxed);
+      if (!socket_broken) {
+        // Final drain pass after stop signal.
+        while (true) {
+          const size_t rem = ring_.pop_batch(batch.data(), batch.size());
+          if (rem == 0) {
+            break;
+          }
+          if (send_batch_fd(sock_fd_, std::span<const LineageEvent>(batch.data(), rem))) {
+            shipped_.fetch_add(rem, std::memory_order_relaxed);
+          } else {
+            break;
+          }
         }
       }
       break;

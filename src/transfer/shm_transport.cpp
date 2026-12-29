@@ -19,13 +19,14 @@ inline constexpr uint32_t kShmControlMagic = 0x4B565348u;  // "KVSH"
 inline constexpr uint32_t kShmControlVersion = 1u;
 inline constexpr size_t kShmControlPageSize = 4096u;
 inline constexpr size_t kCombinedHeaderBytes = kFrameHeaderSize + kKvLayerChunkHeaderSize;  // 80B
+inline constexpr uint32_t kMaxShmSlotCapacity = kFrameHeaderSize + kMaxFramePayloadBytes;
 
 constexpr bool is_power_of_two(uint32_t v) noexcept {
   return v >= 2u && ((v & (v - 1u)) == 0u);
 }
 
 constexpr uint32_t align_up_64(uint32_t v) noexcept {
-  return (v + 63u) & ~63u;
+  return static_cast<uint32_t>((static_cast<uint64_t>(v) + 63ULL) & ~63ULL);
 }
 
 bool is_valid_shm_name(const std::string& name) noexcept {
@@ -89,6 +90,7 @@ struct PosixShmTransport::ShmControlBlock {
   uint32_t slot_capacity = 0;
   uint64_t creator_pid = 0;
 
+  alignas(64) std::atomic<uint32_t> ready{0};
   alignas(64) std::atomic<uint64_t> write_seq{0};
   alignas(64) std::atomic<uint64_t> read_seq{0};
   alignas(64) std::atomic<uint32_t> closed{0};
@@ -139,6 +141,11 @@ PosixShmTransport::ZeroCopyWriteSlot& PosixShmTransport::ZeroCopyWriteSlot::oper
 
 TransportStatus PosixShmTransport::ZeroCopyWriteSlot::commit(
     const KvLayerChunkHeader& meta, uint8_t extra_flags) noexcept {
+  return commit_internal(meta, extra_flags, /*count_zero_copy=*/true);
+}
+
+TransportStatus PosixShmTransport::ZeroCopyWriteSlot::commit_internal(
+    const KvLayerChunkHeader& meta, uint8_t extra_flags, bool count_zero_copy) noexcept {
   if (!valid()) {
     return TransportStatus::kInvalidArgument;
   }
@@ -154,7 +161,8 @@ TransportStatus PosixShmTransport::ZeroCopyWriteSlot::commit(
   }
 
   const size_t payload_len = kKvLayerChunkHeaderSize + static_cast<size_t>(meta.kv_bytes);
-  uint8_t flags = static_cast<uint8_t>(kFrameFlagZeroCopy | extra_flags);
+  uint8_t flags = static_cast<uint8_t>((count_zero_copy ? kFrameFlagZeroCopy : kFrameFlagNone) |
+                                       extra_flags);
   if (owner_->verify_crc_) {
     flags = static_cast<uint8_t>(flags | kFrameFlagVerifyCrc);
   }
@@ -176,7 +184,7 @@ TransportStatus PosixShmTransport::ZeroCopyWriteSlot::commit(
   }
 
   committed_ = true;
-  owner_->commit_write_seq(seq_ + 1, kFrameHeaderSize + payload_len, true);
+  owner_->commit_write_seq(seq_ + 1, kFrameHeaderSize + payload_len, count_zero_copy);
   owner_ = nullptr;
   return TransportStatus::kOk;
 }
@@ -188,12 +196,14 @@ PosixShmTransport::ZeroCopyReadSlot::ZeroCopyReadSlot(PosixShmTransport* owner,
                                                       uint64_t ring_seq,
                                                       KvLayerChunkHeader meta,
                                                       std::span<const uint8_t> kv_data,
-                                                      uint64_t seq_id) noexcept
+                                                      uint64_t seq_id,
+                                                      uint8_t frame_flags) noexcept
     : owner_(owner),
       ring_seq_(ring_seq),
       meta_(meta),
       kv_data_(kv_data),
       seq_id_(seq_id),
+      frame_flags_(frame_flags),
       released_(false) {}
 
 PosixShmTransport::ZeroCopyReadSlot::~ZeroCopyReadSlot() {
@@ -206,6 +216,7 @@ PosixShmTransport::ZeroCopyReadSlot::ZeroCopyReadSlot(ZeroCopyReadSlot&& other) 
       meta_(other.meta_),
       kv_data_(other.kv_data_),
       seq_id_(other.seq_id_),
+      frame_flags_(other.frame_flags_),
       released_(other.released_) {
   other.owner_ = nullptr;
   other.released_ = true;
@@ -220,6 +231,7 @@ PosixShmTransport::ZeroCopyReadSlot& PosixShmTransport::ZeroCopyReadSlot::operat
     meta_ = other.meta_;
     kv_data_ = other.kv_data_;
     seq_id_ = other.seq_id_;
+    frame_flags_ = other.frame_flags_;
     released_ = other.released_;
     other.owner_ = nullptr;
     other.released_ = true;
@@ -228,10 +240,14 @@ PosixShmTransport::ZeroCopyReadSlot& PosixShmTransport::ZeroCopyReadSlot::operat
 }
 
 void PosixShmTransport::ZeroCopyReadSlot::release() noexcept {
+  release_internal(/*count_zero_copy=*/true);
+}
+
+void PosixShmTransport::ZeroCopyReadSlot::release_internal(bool count_zero_copy) noexcept {
   if (owner_ != nullptr && !released_) {
     const size_t total = kCombinedHeaderBytes + kv_data_.size();
     released_ = true;
-    owner_->commit_read_seq(ring_seq_ + 1, total, true);
+    owner_->commit_read_seq(ring_seq_ + 1, total, count_zero_copy);
     owner_ = nullptr;
   }
 }
@@ -250,14 +266,25 @@ std::unique_ptr<PosixShmTransport> PosixShmTransport::create(
   };
 
   if (!is_valid_shm_name(cfg.shm_name) || !is_power_of_two(cfg.slot_count) ||
-      cfg.slot_capacity <= kCombinedHeaderBytes) {
+      cfg.slot_capacity <= kCombinedHeaderBytes ||
+      cfg.slot_capacity > kMaxShmSlotCapacity) {
     set_status(TransportStatus::kInvalidArgument);
     return nullptr;
   }
 
   const uint32_t aligned_slot_cap = align_up_64(cfg.slot_capacity);
-  const size_t total_bytes =
-      kShmControlPageSize + static_cast<size_t>(cfg.slot_count) * aligned_slot_cap;
+  if (aligned_slot_cap < cfg.slot_capacity || (aligned_slot_cap & 63u) != 0u ||
+      aligned_slot_cap > kMaxShmSlotCapacity + 64u) {
+    set_status(TransportStatus::kInvalidArgument);
+    return nullptr;
+  }
+  const uint64_t slots_bytes =
+      static_cast<uint64_t>(cfg.slot_count) * static_cast<uint64_t>(aligned_slot_cap);
+  if (slots_bytes > (1ULL << 34)) {  // Guard against absurd/overflowing segment sizes
+    set_status(TransportStatus::kInvalidArgument);
+    return nullptr;
+  }
+  const size_t total_bytes = kShmControlPageSize + static_cast<size_t>(slots_bytes);
 
   // Clean up any stale segment with the same name before exclusive creation.
   ::shm_unlink(cfg.shm_name.c_str());
@@ -292,7 +319,10 @@ std::unique_ptr<PosixShmTransport> PosixShmTransport::create(
   ctrl->creator_pid = static_cast<uint64_t>(::getpid());
   ctrl->write_seq.store(0, std::memory_order_relaxed);
   ctrl->read_seq.store(0, std::memory_order_relaxed);
-  ctrl->closed.store(0, std::memory_order_release);
+  ctrl->closed.store(0, std::memory_order_relaxed);
+  // Release fence ensures all geometry & sequence fields are visible on weakly
+  // ordered architectures (ARM64) before attach() observes ready == 1.
+  ctrl->ready.store(1u, std::memory_order_release);
 
   auto transport = std::unique_ptr<PosixShmTransport>(new PosixShmTransport());
   transport->shm_name_ = cfg.shm_name;
@@ -329,6 +359,15 @@ std::unique_ptr<PosixShmTransport> PosixShmTransport::attach(
     return nullptr;
   }
 
+  // Verify the backing file is sized to at least the control page before mmap
+  // so an early attach() racing ftruncate() cannot trigger SIGBUS.
+  struct stat st_buf {};
+  if (::fstat(fd, &st_buf) != 0 || st_buf.st_size < static_cast<off_t>(kShmControlPageSize)) {
+    ::close(fd);
+    set_status(TransportStatus::kSystemError);
+    return nullptr;
+  }
+
   // Map control page first to inspect ring geometry safely.
   void* ctrl_ptr = ::mmap(nullptr, kShmControlPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (ctrl_ptr == MAP_FAILED) {
@@ -338,21 +377,39 @@ std::unique_ptr<PosixShmTransport> PosixShmTransport::attach(
   }
 
   const auto* probe = static_cast<const ShmControlBlock*>(ctrl_ptr);
+  bool is_ready = false;
+  for (int spin = 0; spin < 200; ++spin) {
+    if (probe->ready.load(std::memory_order_acquire) == 1u) {
+      is_ready = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+  }
   const uint32_t magic = probe->magic;
   const uint32_t version = probe->version;
   const uint32_t slot_count = probe->slot_count;
   const uint32_t slot_capacity = probe->slot_capacity;
   ::munmap(ctrl_ptr, kShmControlPageSize);
 
-  if (magic != kShmControlMagic || version != kShmControlVersion ||
-      !is_power_of_two(slot_count) || slot_capacity <= kCombinedHeaderBytes) {
+  if (!is_ready || magic != kShmControlMagic || version != kShmControlVersion ||
+      !is_power_of_two(slot_count) || slot_capacity <= kCombinedHeaderBytes ||
+      slot_capacity > kMaxShmSlotCapacity + 64u || (slot_capacity & 63u) != 0u) {
     ::close(fd);
     set_status(TransportStatus::kCorruptFrame);
     return nullptr;
   }
 
-  const size_t total_bytes =
-      kShmControlPageSize + static_cast<size_t>(slot_count) * slot_capacity;
+  const uint64_t total_bytes_u64 =
+      static_cast<uint64_t>(kShmControlPageSize) +
+      static_cast<uint64_t>(slot_count) * static_cast<uint64_t>(slot_capacity);
+  if (::fstat(fd, &st_buf) != 0 ||
+      static_cast<uint64_t>(st_buf.st_size) < total_bytes_u64) {
+    ::close(fd);
+    set_status(TransportStatus::kCorruptFrame);
+    return nullptr;
+  }
+
+  const size_t total_bytes = static_cast<size_t>(total_bytes_u64);
   void* ptr = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (ptr == MAP_FAILED) {
     ::close(fd);
@@ -529,7 +586,7 @@ TransportStatus PosixShmTransport::acquire_read_slot(ZeroCopyReadSlot& out_slot,
       }
 
       const std::span<const uint8_t> kv_view = payload.subspan(kKvLayerChunkHeaderSize);
-      out_slot = ZeroCopyReadSlot(this, r, meta, kv_view, hdr.seq_id);
+      out_slot = ZeroCopyReadSlot(this, r, meta, kv_view, hdr.seq_id, hdr.flags);
       return TransportStatus::kOk;
     }
 
@@ -568,7 +625,7 @@ TransportStatus PosixShmTransport::send_chunk(const KvLayerChunkHeader& meta,
   if (!kv_payload.empty()) {
     std::memcpy(slot.kv_payload_buffer().data(), kv_payload.data(), kv_payload.size());
   }
-  return slot.commit(adjusted);
+  return slot.commit_internal(adjusted, kFrameFlagNone, /*count_zero_copy=*/false);
 }
 
 TransportStatus PosixShmTransport::recv_chunk(KvChunkPacket& out_packet,
@@ -581,9 +638,9 @@ TransportStatus PosixShmTransport::recv_chunk(KvChunkPacket& out_packet,
 
   out_packet.meta = slot.meta();
   out_packet.seq_id = slot.seq_id();
-  out_packet.frame_flags = kFrameFlagZeroCopy;
+  out_packet.frame_flags = slot.frame_flags();
   out_packet.kv_data.assign(slot.kv_payload().begin(), slot.kv_payload().end());
-  slot.release();
+  slot.release_internal(/*count_zero_copy=*/false);
   return TransportStatus::kOk;
 }
 

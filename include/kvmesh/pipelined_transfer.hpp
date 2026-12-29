@@ -150,7 +150,7 @@ class TransferBackpressureMonitor {
   explicit TransferBackpressureMonitor(BackpressureConfig cfg = {});
 
   void on_enqueue(uint64_t bytes) noexcept;
-  void on_complete(uint64_t bytes, double transfer_seconds) noexcept;
+  void on_complete(uint64_t bytes, double transfer_seconds, bool ok = true) noexcept;
 
   [[nodiscard]] double estimated_transfer_ms(uint64_t additional_bytes) const noexcept;
   [[nodiscard]] FallbackReason evaluate_admission(double ttft_budget_ms,
@@ -235,6 +235,7 @@ class PipelinedTransferEngine {
     uint32_t transferred = 0;
     double cumulative_send_ns = 0.0;
     TransportStatus error_status = TransportStatus::kOk;
+    std::atomic<bool> failed{false};
   };
 
   struct PendingLayerJob {
@@ -282,17 +283,24 @@ struct ReceivedRequestKv {
 
 class DecodeTransferReceiver {
  public:
-  explicit DecodeTransferReceiver(IKvTransport& transport);
+  explicit DecodeTransferReceiver(IKvTransport& transport,
+                                  size_t max_buffered_packets = 1024);
 
   // Receives layers until the specified request_id has received all its layers
-  // (or timeout/error occurs).
+  // (or timeout/error occurs). Interleaved packets belonging to other
+  // concurrent request_ids are buffered cleanly rather than dropped.
   TransportStatus receive_request(uint64_t request_id,
                                   uint32_t expected_layers,
                                   ReceivedRequestKv& out_kv,
                                   std::chrono::milliseconds per_chunk_timeout);
 
+  [[nodiscard]] size_t buffered_packet_count() const noexcept { return total_buffered_; }
+
  private:
   IKvTransport& transport_;
+  size_t max_buffered_packets_ = 1024;
+  size_t total_buffered_ = 0;
+  std::unordered_map<uint64_t, std::deque<KvChunkPacket>> buffered_by_req_;
 };
 
 }  // namespace kvmesh

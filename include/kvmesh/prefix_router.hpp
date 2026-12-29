@@ -73,14 +73,19 @@ class DistributedRadixDirectory {
                      std::span<const uint64_t> block_hashes,
                      uint64_t now_ms);
 
-  // Finds longest valid (non-expired) prefix match per worker.
+  // Finds longest contiguous, valid (non-expired) prefix match per worker.
+  // If `out_had_stale_entry` is non-null, sets it to true when at least one
+  // matching prefix entry was filtered out due to TTL expiration.
   std::vector<PrefixMatchResult> lookup_matches(std::span<const uint64_t> block_hashes,
-                                                uint64_t now_ms) const;
+                                                uint64_t now_ms,
+                                                bool* out_had_stale_entry = nullptr) const;
 
-  // Removes a specific prefix branch for `worker_id` (e.g., on LRU eviction or
-  // when a decode/prefill worker reports a stale-index cache miss).
+  // Removes `worker_id` from the subtree rooted at `block_hashes[evicted_from_depth]`
+  // (preserving intact shared ancestors at depth < evicted_from_depth) and prunes
+  // empty RadixNodes to reclaim directory memory.
   void invalidate_prefix(uint32_t worker_id,
-                         std::span<const uint64_t> block_hashes);
+                         std::span<const uint64_t> block_hashes,
+                         size_t evicted_from_depth = 0);
 
   // Removes all entries owned by `worker_id` (e.g., worker crash / scale-down).
   void evict_worker(uint32_t worker_id);
@@ -101,7 +106,7 @@ class DistributedRadixDirectory {
     std::unordered_map<uint32_t, WorkerStamp> workers;
   };
 
-  void evict_worker_recursive(RadixNode& node, uint32_t worker_id);
+  bool evict_worker_recursive(RadixNode& node, uint32_t worker_id);
   size_t prune_recursive(RadixNode& node, uint64_t now_ms);
 
   RadixDirectoryConfig cfg_;
@@ -205,9 +210,11 @@ class PrefixLocalityRouter final : public IRouter {
   std::string_view name() const noexcept override { return "prefix_locality"; }
 
   // Called when a worker reports that a routed prefix block was already evicted
-  // locally (stale index). Immediately invalidates the stale directory branch.
+  // locally (stale index). Immediately invalidates the stale directory subtree
+  // starting at `evicted_from_depth` while preserving intact ancestor blocks.
   void report_stale_prefix_miss(uint32_t worker_id,
-                                std::span<const uint64_t> block_hashes);
+                                std::span<const uint64_t> block_hashes,
+                                size_t evicted_from_depth = 0);
 
   [[nodiscard]] uint64_t hotspot_sheds() const noexcept {
     return hotspot_sheds_.load(std::memory_order_relaxed);

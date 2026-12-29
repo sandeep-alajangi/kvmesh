@@ -72,14 +72,20 @@ void DistributedRadixDirectory::insert_prefix(uint32_t worker_id,
     } else {
       cur = it->second.get();
     }
-    cur->workers[worker_id] = WorkerStamp{.updated_ms = now_ms};
+    auto& stamp = cur->workers[worker_id];
+    stamp.updated_ms = std::max(stamp.updated_ms, now_ms);
   }
   total_inserts_.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::vector<PrefixMatchResult> DistributedRadixDirectory::lookup_matches(
-    std::span<const uint64_t> block_hashes, uint64_t now_ms) const {
+    std::span<const uint64_t> block_hashes,
+    uint64_t now_ms,
+    bool* out_had_stale_entry) const {
   total_lookups_.fetch_add(1, std::memory_order_relaxed);
+  if (out_had_stale_entry != nullptr) {
+    *out_had_stale_entry = false;
+  }
   std::vector<PrefixMatchResult> results;
   if (block_hashes.empty()) {
     return results;
@@ -88,6 +94,8 @@ std::vector<PrefixMatchResult> DistributedRadixDirectory::lookup_matches(
   std::shared_lock<std::shared_mutex> lock(mu_);
   const RadixNode* cur = root_.get();
   std::unordered_map<uint32_t, PrefixMatchResult> best_per_worker;
+  std::unordered_map<uint32_t, double> active_workers;
+  bool had_stale = false;
 
   uint32_t depth = 0;
   for (uint64_t bh : block_hashes) {
@@ -98,24 +106,68 @@ std::vector<PrefixMatchResult> DistributedRadixDirectory::lookup_matches(
     cur = it->second.get();
     ++depth;
 
-    for (const auto& [worker_id, stamp] : cur->workers) {
-      const uint64_t age_ms = (now_ms >= stamp.updated_ms) ? (now_ms - stamp.updated_ms) : 0ULL;
-      if (age_ms > cfg_.entry_ttl_ms) {
-        stale_entries_filtered_.fetch_add(1, std::memory_order_relaxed);
-        continue;
+    std::unordered_map<uint32_t, double> next_active;
+    if (depth == 1) {
+      for (const auto& [worker_id, stamp] : cur->workers) {
+        const uint64_t age_ms =
+            (now_ms >= stamp.updated_ms) ? (now_ms - stamp.updated_ms) : 0ULL;
+        if (age_ms > cfg_.entry_ttl_ms) {
+          stale_entries_filtered_.fetch_add(1, std::memory_order_relaxed);
+          had_stale = true;
+          continue;
+        }
+        double conf = 1.0;
+        if (cfg_.soft_decay_tau_ms > 0 && age_ms > 0) {
+          conf = std::exp(-static_cast<double>(age_ms) /
+                          static_cast<double>(cfg_.soft_decay_tau_ms));
+        }
+        next_active.emplace(worker_id, conf);
+        best_per_worker[worker_id] = PrefixMatchResult{
+            .worker_id = worker_id,
+            .matched_blocks = depth,
+            .matched_tokens = depth * cfg_.block_size_tokens,
+            .freshness_confidence = conf,
+        };
       }
-      double conf = 1.0;
-      if (cfg_.soft_decay_tau_ms > 0 && age_ms > 0) {
-        conf = std::exp(-static_cast<double>(age_ms) /
-                        static_cast<double>(cfg_.soft_decay_tau_ms));
+    } else {
+      // Enforce causal KV contiguity: a worker can only match block `depth` if
+      // it also held valid non-expired KV blocks for ALL ancestors [1..depth-1].
+      for (const auto& [worker_id, prev_conf] : active_workers) {
+        auto wit = cur->workers.find(worker_id);
+        if (wit == cur->workers.end()) {
+          continue;
+        }
+        const uint64_t age_ms =
+            (now_ms >= wit->second.updated_ms) ? (now_ms - wit->second.updated_ms) : 0ULL;
+        if (age_ms > cfg_.entry_ttl_ms) {
+          stale_entries_filtered_.fetch_add(1, std::memory_order_relaxed);
+          had_stale = true;
+          continue;
+        }
+        double conf = 1.0;
+        if (cfg_.soft_decay_tau_ms > 0 && age_ms > 0) {
+          conf = std::exp(-static_cast<double>(age_ms) /
+                          static_cast<double>(cfg_.soft_decay_tau_ms));
+        }
+        const double path_conf = std::min(prev_conf, conf);
+        next_active.emplace(worker_id, path_conf);
+        best_per_worker[worker_id] = PrefixMatchResult{
+            .worker_id = worker_id,
+            .matched_blocks = depth,
+            .matched_tokens = depth * cfg_.block_size_tokens,
+            .freshness_confidence = path_conf,
+        };
       }
-      PrefixMatchResult m{};
-      m.worker_id = worker_id;
-      m.matched_blocks = depth;
-      m.matched_tokens = depth * cfg_.block_size_tokens;
-      m.freshness_confidence = conf;
-      best_per_worker[worker_id] = m;
     }
+
+    active_workers = std::move(next_active);
+    if (active_workers.empty()) {
+      break;
+    }
+  }
+
+  if (out_had_stale_entry != nullptr) {
+    *out_had_stale_entry = had_stale;
   }
 
   results.reserve(best_per_worker.size());
@@ -133,32 +185,56 @@ std::vector<PrefixMatchResult> DistributedRadixDirectory::lookup_matches(
 }
 
 void DistributedRadixDirectory::invalidate_prefix(uint32_t worker_id,
-                                                  std::span<const uint64_t> block_hashes) {
-  if (block_hashes.empty()) {
+                                                  std::span<const uint64_t> block_hashes,
+                                                  size_t evicted_from_depth) {
+  if (block_hashes.empty() || evicted_from_depth >= block_hashes.size()) {
     return;
   }
   std::unique_lock<std::shared_mutex> lock(mu_);
   RadixNode* cur = root_.get();
-  bool removed_any = false;
-  for (uint64_t bh : block_hashes) {
-    auto it = cur->children.find(bh);
+  std::vector<std::pair<RadixNode*, uint64_t>> path;
+  path.reserve(evicted_from_depth + 1);
+
+  for (size_t d = 0; d <= evicted_from_depth; ++d) {
+    auto it = cur->children.find(block_hashes[d]);
     if (it == cur->children.end()) {
+      return;
+    }
+    path.emplace_back(cur, block_hashes[d]);
+    cur = it->second.get();
+  }
+
+  // Evict `worker_id` from the evicted block and all its causal descendants,
+  // preserving shared ancestor prefix blocks at depths < evicted_from_depth.
+  const bool removed_any = evict_worker_recursive(*cur, worker_id);
+
+  // Prune empty nodes back up the walked path to reclaim memory cleanly.
+  for (auto pit = path.rbegin(); pit != path.rend(); ++pit) {
+    RadixNode* parent = pit->first;
+    const uint64_t key = pit->second;
+    auto cit = parent->children.find(key);
+    if (cit != parent->children.end() &&
+        cit->second->workers.empty() && cit->second->children.empty()) {
+      parent->children.erase(cit);
+      if (node_count_ > 1) {
+        --node_count_;
+      }
+    } else {
       break;
     }
-    cur = it->second.get();
-    if (cur->workers.erase(worker_id) > 0) {
-      removed_any = true;
-    }
   }
+
   if (removed_any) {
     false_positive_evictions_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
-void DistributedRadixDirectory::evict_worker_recursive(RadixNode& node, uint32_t worker_id) {
-  node.workers.erase(worker_id);
+bool DistributedRadixDirectory::evict_worker_recursive(RadixNode& node, uint32_t worker_id) {
+  bool removed = (node.workers.erase(worker_id) > 0);
   for (auto it = node.children.begin(); it != node.children.end();) {
-    evict_worker_recursive(*it->second, worker_id);
+    if (evict_worker_recursive(*it->second, worker_id)) {
+      removed = true;
+    }
     if (it->second->workers.empty() && it->second->children.empty()) {
       it = node.children.erase(it);
       if (node_count_ > 1) {
@@ -168,11 +244,12 @@ void DistributedRadixDirectory::evict_worker_recursive(RadixNode& node, uint32_t
       ++it;
     }
   }
+  return removed;
 }
 
 void DistributedRadixDirectory::evict_worker(uint32_t worker_id) {
   std::unique_lock<std::shared_mutex> lock(mu_);
-  evict_worker_recursive(*root_, worker_id);
+  (void)evict_worker_recursive(*root_, worker_id);
 }
 
 size_t DistributedRadixDirectory::prune_recursive(RadixNode& node, uint64_t now_ms) {
@@ -309,8 +386,10 @@ double PrefixLocalityRouter::compute_kv_pressure(double utilization) const noexc
 }
 
 void PrefixLocalityRouter::report_stale_prefix_miss(
-    uint32_t worker_id, std::span<const uint64_t> block_hashes) {
-  directory_.invalidate_prefix(worker_id, block_hashes);
+    uint32_t worker_id,
+    std::span<const uint64_t> block_hashes,
+    size_t evicted_from_depth) {
+  directory_.invalidate_prefix(worker_id, block_hashes, evicted_from_depth);
   stale_fallbacks_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -327,7 +406,15 @@ RoutingDecision PrefixLocalityRouter::route(const RoutingRequest& req,
     return RoutingDecision{};
   }
 
-  const auto matches = directory_.lookup_matches(req.prefix_block_hashes, req.now_ms);
+  const uint32_t effective_prompt_tokens =
+      (req.prompt_tokens > 0)
+          ? req.prompt_tokens
+          : static_cast<uint32_t>(req.prefix_block_hashes.size() *
+                                  directory_.block_size_tokens());
+
+  bool had_stale_entry = false;
+  const auto matches =
+      directory_.lookup_matches(req.prefix_block_hashes, req.now_ms, &had_stale_entry);
   std::unordered_map<uint32_t, PrefixMatchResult> match_map;
   match_map.reserve(matches.size());
   for (const auto& m : matches) {
@@ -346,6 +433,17 @@ RoutingDecision PrefixLocalityRouter::route(const RoutingRequest& req,
     }
   }
 
+  // Reference healthy prefill rate (max across healthy candidates) prevents a
+  // slow straggler from receiving an artificially inflated DeltaTTFT_hit score:
+  //   DeltaTTFT_net(w) = L / R_ref - (L - confidence * L_hit) / R_w
+  // For homogeneous workers (R_w == R_ref), this reduces identically to
+  // confidence * L_hit / R_ref. For a 3x straggler (R_w = R_ref / 3), uncached
+  // tokens incur a 3x compute penalty so traffic sheds off the straggler.
+  double ref_prefill_rate = 1e-3;
+  for (const WorkerLoadState* w : candidates) {
+    ref_prefill_rate = std::max(ref_prefill_rate, w->prefill_tokens_per_ms);
+  }
+
   const WorkerLoadState* best_worker = nullptr;
   double best_score = -std::numeric_limits<double>::infinity();
   uint32_t best_matched_tokens = 0;
@@ -356,13 +454,16 @@ RoutingDecision PrefixLocalityRouter::route(const RoutingRequest& req,
     double confidence = 0.0;
     auto it = match_map.find(w->worker_id);
     if (it != match_map.end()) {
-      matched_tokens = std::min(it->second.matched_tokens, req.prompt_tokens);
+      matched_tokens = std::min(it->second.matched_tokens, effective_prompt_tokens);
       confidence = it->second.freshness_confidence;
     }
 
     const double prefill_rate = std::max(w->prefill_tokens_per_ms, 1e-3);
-    const double delta_ttft_ms =
-        confidence * (static_cast<double>(matched_tokens) / prefill_rate);
+    const double prompt_l = static_cast<double>(effective_prompt_tokens);
+    const double effective_hit = confidence * static_cast<double>(matched_tokens);
+    const double ref_cold_ms = prompt_l / ref_prefill_rate;
+    const double worker_comp_ms = std::max(0.0, prompt_l - effective_hit) / prefill_rate;
+    const double delta_ttft_ms = ref_cold_ms - worker_comp_ms;
     const double kv_pressure = compute_kv_pressure(w->kv_cache_utilization);
 
     // Hard KV threshold penalty prevents routing to an OOM-bound worker even on
@@ -401,7 +502,7 @@ RoutingDecision PrefixLocalityRouter::route(const RoutingRequest& req,
     hotspot_sheds_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  if (matches.empty() && !req.prefix_block_hashes.empty()) {
+  if (matches.empty() && had_stale_entry) {
     d.stale_fallback_used = true;
     stale_fallbacks_.fetch_add(1, std::memory_order_relaxed);
   }

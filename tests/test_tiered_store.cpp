@@ -248,6 +248,40 @@ KVMESH_TEST(concurrent_tier_eviction_and_prefetch_tsan) {
   KVMESH_CHECK_EQ(store.stats().nvme_crc_errors, 0ULL);
 }
 
+KVMESH_TEST(tiered_store_aba_generation_guard_prevents_stale_overwrite) {
+  TieredKvConfig cfg{};
+  cfg.kv_block_bytes = 32 * 1024;
+  cfg.tier0_capacity_bytes = 2 * cfg.kv_block_bytes;
+  cfg.tier1_capacity_bytes = 2 * cfg.kv_block_bytes;
+  cfg.tier2_capacity_bytes = 16 * cfg.kv_block_bytes;
+  cfg.tier0_high_watermark = 1.0;
+  cfg.tier1_high_watermark = 1.0;
+  cfg.bypass_os_page_cache = false;
+
+  TieredKvStore store(cfg);
+  const auto v1 = make_kv_block(cfg.kv_block_bytes, 111);
+  const auto v2 = make_kv_block(cfg.kv_block_bytes, 222);
+
+  // Put v1 at key=7 and push it down to Tier 2 NVMe.
+  KVMESH_CHECK(store.put(7, v1));
+  KVMESH_CHECK(store.demote_once(7));
+  KVMESH_CHECK(store.demote_once(7));
+  KVMESH_CHECK(store.locate(7) == KvTier::kTier2Nvme);
+
+  // Race async prefetch of old v1 against concurrent overwrite with v2 + demotion to Tier 1.
+  store.prefetch_async(7);
+  KVMESH_CHECK(store.put(7, v2));
+  KVMESH_CHECK(store.demote_once(7));  // Move v2 to Tier 1 so Tier 0 has no key=7!
+  KVMESH_CHECK(store.wait_all_prefetches(3000ms));
+
+  // Even though Tier 0 didn't hold key=7 during the race, generation guard MUST
+  // prevent stale v1 from ever overwriting v2!
+  auto after = store.get(7, /*promote_to_tier0=*/true);
+  KVMESH_CHECK(after.found);
+  KVMESH_CHECK(after.data == v2);
+  KVMESH_CHECK_EQ(store.stats().nvme_crc_errors, 0ULL);
+}
+
 int main() {
   return kvmesh::test::run_all_tests();
 }

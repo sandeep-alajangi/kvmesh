@@ -76,6 +76,7 @@ add_library(kvmesh_core STATIC
 target_include_directories(kvmesh_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 

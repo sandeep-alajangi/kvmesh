@@ -208,6 +208,67 @@ KVMESH_TEST(link_throttle_triggers_automatic_colocated_fallback) {
   engine.shutdown();
 }
 
+KVMESH_TEST(backpressure_no_double_count_and_interleaved_decode_rx) {
+  // Verify evaluate_admission does NOT double-count pending_bytes_.
+  BackpressureConfig bcfg{};
+  bcfg.initial_link_gbps = 1.0;  // 1 GB/s -> 10 MB takes 10 ms
+  bcfg.high_watermark_chunks = 64;
+  bcfg.high_watermark_bytes = 100ULL * 1024ULL * 1024ULL;
+  bcfg.budget_headroom_ratio = 0.90;
+  TransferBackpressureMonitor mon(bcfg);
+
+  mon.on_enqueue(10ULL * 1000ULL * 1000ULL);  // 10 MB pending = 10 ms
+  // 10 MB pending + 10 MB new = 20 ms total. With budget 25 ms * 0.9 = 22.5 ms:
+  // If pending_bytes_ were double-counted (30 ms), this would wrongly fallback!
+  KVMESH_CHECK(mon.evaluate_admission(/*ttft_budget_ms=*/25.0, /*prefill=*/5.0,
+                                      10ULL * 1000ULL * 1000ULL) == FallbackReason::kNone);
+
+  // Failed on_complete must decrement pending counters WITHOUT polluting EWMA or transferred count.
+  const double ewma_before = mon.snapshot().ewma_link_gbps;
+  mon.on_complete(10ULL * 1000ULL * 1000ULL, 100.0, /*ok=*/false);
+  KVMESH_CHECK_EQ(mon.snapshot().pending_chunks, 0u);
+  KVMESH_CHECK_EQ(mon.snapshot().pending_bytes, 0ULL);
+  KVMESH_CHECK_EQ(mon.snapshot().total_chunks_transferred, 0ULL);
+  KVMESH_CHECK_NEAR(mon.snapshot().ewma_link_gbps, ewma_before, 1e-9);
+
+  // Verify DecodeTransferReceiver buffers interleaved chunks from concurrent request_ids.
+  ShmTransportConfig scfg{};
+  scfg.shm_name = make_unique_shm_name("intlv");
+  scfg.slot_count = 16;
+  scfg.slot_capacity = 8192;
+  auto shm = PosixShmTransport::create(scfg);
+  KVMESH_CHECK(shm != nullptr);
+
+  auto send_layer = [&](uint64_t req_id, uint32_t layer_id, uint8_t tag) {
+    std::vector<uint8_t> buf(1024, tag);
+    KvLayerChunkHeader h{};
+    h.request_id = req_id;
+    h.layer_id = layer_id;
+    h.num_layers = 2;
+    h.kv_bytes = buf.size();
+    KVMESH_CHECK(shm->send_chunk(h, buf, 500ms) == TransportStatus::kOk);
+  };
+
+  // Interleave req 10 and req 20 layers!
+  send_layer(10, 0, 0x10);
+  send_layer(20, 0, 0x20);
+  send_layer(20, 1, 0x21);
+  send_layer(10, 1, 0x11);
+
+  DecodeTransferReceiver rx(*shm);
+  ReceivedRequestKv kv10{}, kv20{};
+  KVMESH_CHECK(rx.receive_request(10, 2, kv10, 500ms) == TransportStatus::kOk);
+  KVMESH_CHECK(kv10.complete());
+  KVMESH_CHECK_EQ(kv10.layer_blobs[0][0], 0x10u);
+  KVMESH_CHECK_EQ(kv10.layer_blobs[1][0], 0x11u);
+  // Both packets for req 20 must have been buffered cleanly, not dropped!
+  KVMESH_CHECK_EQ(rx.buffered_packet_count(), 2u);
+  KVMESH_CHECK(rx.receive_request(20, 2, kv20, 500ms) == TransportStatus::kOk);
+  KVMESH_CHECK(kv20.complete());
+  KVMESH_CHECK_EQ(kv20.layer_blobs[0][0], 0x20u);
+  KVMESH_CHECK_EQ(kv20.layer_blobs[1][0], 0x21u);
+}
+
 int main() {
   return kvmesh::test::run_all_tests();
 }

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -125,6 +126,9 @@ class PosixShmTransport final : public IKvTransport {
 
    private:
     friend class PosixShmTransport;
+    TransportStatus commit_internal(const KvLayerChunkHeader& meta,
+                                    uint8_t extra_flags,
+                                    bool count_zero_copy) noexcept;
     ZeroCopyWriteSlot(PosixShmTransport* owner,
                       uint64_t seq,
                       uint8_t* slot_base,
@@ -151,21 +155,25 @@ class PosixShmTransport final : public IKvTransport {
     [[nodiscard]] const KvLayerChunkHeader& meta() const noexcept { return meta_; }
     [[nodiscard]] std::span<const uint8_t> kv_payload() const noexcept { return kv_data_; }
     [[nodiscard]] uint64_t seq_id() const noexcept { return seq_id_; }
+    [[nodiscard]] uint8_t frame_flags() const noexcept { return frame_flags_; }
     void release() noexcept;
 
    private:
     friend class PosixShmTransport;
+    void release_internal(bool count_zero_copy) noexcept;
     ZeroCopyReadSlot(PosixShmTransport* owner,
                      uint64_t ring_seq,
                      KvLayerChunkHeader meta,
                      std::span<const uint8_t> kv_data,
-                     uint64_t seq_id) noexcept;
+                     uint64_t seq_id,
+                     uint8_t frame_flags) noexcept;
 
     PosixShmTransport* owner_ = nullptr;
     uint64_t ring_seq_ = 0;
     KvLayerChunkHeader meta_{};
     std::span<const uint8_t> kv_data_{};
     uint64_t seq_id_ = 0;
+    uint8_t frame_flags_ = 0;
     bool released_ = false;
   };
 
@@ -289,6 +297,8 @@ class TcpSocketTransport final : public IKvTransport {
 
   std::atomic<int> fd_{-1};
   bool verify_crc_ = true;
+  std::mutex send_mu_;
+  std::mutex recv_mu_;
   std::atomic<uint64_t> send_seq_{0};
   std::atomic<uint64_t> next_region_id_{1};
 
@@ -327,14 +337,19 @@ class TcpKqueueServer {
   void reactor_loop();
   void handle_accept(int event_fd);
   void handle_client_read(int client_fd, int event_fd);
+  bool parse_client_frames(ClientConn& conn, int event_fd, bool& out_protocol_error);
   void close_client(int client_fd, int event_fd);
+  void set_clients_read_enabled(int event_fd, bool enabled);
+  void notify_reactor() noexcept;
 
   TcpTransportConfig cfg_;
   int listen_fd_ = -1;
+  int kq_fd_ = -1;
   int wakeup_pipe_[2] = {-1, -1};
   uint16_t bound_port_ = 0;
 
   std::atomic<bool> running_{false};
+  std::atomic<bool> reads_paused_{false};
   std::thread reactor_thread_;
 
   mutable std::mutex queue_mu_;

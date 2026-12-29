@@ -27,7 +27,7 @@ bool pwrite_all(int fd, const uint8_t* buf, size_t len, off_t offset) noexcept {
   while (done < len) {
     const ssize_t n = ::pwrite(fd, buf + done, len - done, offset + static_cast<off_t>(done));
     if (n <= 0) {
-      if (errno == EINTR) {
+      if (n < 0 && errno == EINTR) {
         continue;
       }
       return false;
@@ -271,7 +271,7 @@ bool TieredKvStore::write_to_nvme_locked(uint64_t key, const AlignedBuffer& buf)
     tier2_map_.erase(existing);
   }
 
-  enforce_tier2_capacity_locked();
+  enforce_tier2_capacity_locked(buf.logical_size);
 
   uint64_t slot_idx = 0;
   if (!free_nvme_slots_.empty()) {
@@ -289,6 +289,7 @@ bool TieredKvStore::write_to_nvme_locked(uint64_t key, const AlignedBuffer& buf)
 
   Tier2SlotMeta meta{};
   meta.slot_index = slot_idx;
+  meta.generation = next_nvme_generation_++;
   meta.logical_size = buf.logical_size;
   meta.crc32 = crc32_compute(std::span<const uint8_t>(buf.ptr, buf.logical_size));
 
@@ -318,9 +319,9 @@ bool TieredKvStore::read_from_nvme_slot(const Tier2SlotMeta& meta, AlignedBuffer
   return true;
 }
 
-void TieredKvStore::enforce_tier2_capacity_locked() {
+void TieredKvStore::enforce_tier2_capacity_locked(size_t incoming_bytes) {
   while (!tier2_lru_.empty() &&
-         tier2_used_bytes_ + cfg_.kv_block_bytes > cfg_.tier2_capacity_bytes) {
+         tier2_used_bytes_ + incoming_bytes > cfg_.tier2_capacity_bytes) {
     const uint64_t victim_key = tier2_lru_.back();
     tier2_lru_.pop_back();
     auto it = tier2_map_.find(victim_key);
@@ -490,11 +491,22 @@ KvFetchResult TieredKvStore::get(uint64_t block_key, bool promote_to_tier0) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     unpin_nvme_slot_locked(nvme_meta.slot_index);
-    if (read_ok && promote_to_tier0 && tier0_map_.find(block_key) == tier0_map_.end()) {
-      // Capture payload before moving buffer into Tier 0.
-      res.data.assign(loaded.ptr, loaded.ptr + loaded.logical_size);
-      promote_entry_into_tier0_locked(block_key, std::move(loaded));
-      promotions_to_tier0_.fetch_add(1, std::memory_order_relaxed);
+    // Guard against ABA stale-data overwrite: only promote `loaded` if the
+    // exact (slot_index, generation) we read is still the authoritative entry
+    // in Tier 2 and the key has not been concurrently updated in Tier 0/1/2.
+    if (read_ok && promote_to_tier0) {
+      auto it2 = tier2_map_.find(block_key);
+      const bool same_generation =
+          (it2 != tier2_map_.end() &&
+           it2->second.meta.slot_index == nvme_meta.slot_index &&
+           it2->second.meta.generation == nvme_meta.generation &&
+           tier0_map_.find(block_key) == tier0_map_.end() &&
+           tier1_map_.find(block_key) == tier1_map_.end());
+      if (same_generation) {
+        res.data.assign(loaded.ptr, loaded.ptr + loaded.logical_size);
+        promote_entry_into_tier0_locked(block_key, std::move(loaded));
+        promotions_to_tier0_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   }
 
@@ -549,14 +561,16 @@ bool TieredKvStore::demote_once(uint64_t block_key) {
     return true;
   }
   if (auto it1 = tier1_map_.find(block_key); it1 != tier1_map_.end()) {
-    AlignedBuffer buf = std::move(it1->second.buf);
-    tier1_lru_.erase(it1->second.lru_it);
-    tier1_used_bytes_ -= buf.logical_size;
-    tier1_map_.erase(it1);
-    if (write_to_nvme_locked(block_key, buf)) {
-      demotions_1_to_2_.fetch_add(1, std::memory_order_relaxed);
-      return true;
+    // Persist to NVMe BEFORE removing from Tier 1 so an I/O failure never
+    // drops the block silently.
+    if (!write_to_nvme_locked(block_key, it1->second.buf)) {
+      return false;
     }
+    tier1_lru_.erase(it1->second.lru_it);
+    tier1_used_bytes_ -= it1->second.buf.logical_size;
+    tier1_map_.erase(it1);
+    demotions_1_to_2_.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
   return false;
 }
@@ -642,9 +656,18 @@ void TieredKvStore::prefetch_worker_loop() {
       const bool read_ok = read_from_nvme_slot(nvme_meta, loaded);
       std::lock_guard<std::mutex> lock(mu_);
       unpin_nvme_slot_locked(nvme_meta.slot_index);
-      if (read_ok && tier0_map_.find(key) == tier0_map_.end()) {
-        promote_entry_into_tier0_locked(key, std::move(loaded));
-        promoted = true;
+      if (read_ok) {
+        auto it2 = tier2_map_.find(key);
+        const bool same_generation =
+            (it2 != tier2_map_.end() &&
+             it2->second.meta.slot_index == nvme_meta.slot_index &&
+             it2->second.meta.generation == nvme_meta.generation &&
+             tier0_map_.find(key) == tier0_map_.end() &&
+             tier1_map_.find(key) == tier1_map_.end());
+        if (same_generation) {
+          promote_entry_into_tier0_locked(key, std::move(loaded));
+          promoted = true;
+        }
       }
     }
 

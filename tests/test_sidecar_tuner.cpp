@@ -216,6 +216,47 @@ KVMESH_TEST(goodput_auto_tuner_closed_loop_convergence) {
   KVMESH_CHECK_EQ(a3.target_prefill_replicas + a3.target_decode_replicas, 16u);
   KVMESH_CHECK(a3.target_tier0_watermark > a2.target_tier0_watermark);
   KVMESH_CHECK(a3.goodput_per_gpu_dollar > a1.goodput_per_gpu_dollar);
+
+  // Scenario 4 (donor headroom veto): TTFT is violated, but Decode is at 95% of
+  // its TPOT SLO (38ms >= 40 * 0.85 = 34ms) -> MUST veto borrowing GPUs from Decode!
+  ClusterTelemetryWindow w4{};
+  w4.now_ms = 30000;
+  w4.prefill_replicas = a3.target_prefill_replicas;
+  w4.decode_replicas = a3.target_decode_replicas;
+  w4.goodput_rps = 40.0;
+  w4.p99_ttft_ms = 260.0;  // > 200ms SLO
+  w4.ttft_slo_ms = 200.0;
+  w4.p99_tpot_ms = 38.0;   // <= 40ms SLO, but > 34ms headroom cap!
+  w4.tpot_slo_ms = 40.0;
+  const auto a4 = tuner.step(w4);
+  KVMESH_CHECK(!a4.ratio_changed);
+  KVMESH_CHECK_EQ(a4.target_decode_replicas, w4.decode_replicas);
+  KVMESH_CHECK(a4.rationale.find("donor_decode_lacks_headroom") != std::string::npos);
+}
+
+KVMESH_TEST(sidecar_client_bounded_stop_when_collector_closes) {
+  const std::string sock = make_unique_unix_socket_path("wdg");
+  LineageSidecarCollector collector(SidecarCollectorConfig{.socket_path = sock});
+  KVMESH_CHECK(collector.start());
+
+  TelemetrySidecarClient client(sock);
+  KVMESH_CHECK(client.start());
+
+  // Stop collector abruptly while client continues emitting -> flush_and_stop
+  // must exit promptly (bounded by SO_SNDTIMEO / EPIPE) without hanging.
+  collector.stop();
+  for (uint64_t i = 0; i < 2000; ++i) {
+    LineageEvent ev{};
+    ev.request_id = i;
+    (void)client.emit(ev);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  client.flush_and_stop();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count();
+  KVMESH_CHECK(elapsed_ms < 1500);
 }
 
 int main() {

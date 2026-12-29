@@ -48,17 +48,27 @@ TunerAction GoodputAutoTuner::step(const ClusterTelemetryWindow& w) {
     int32_t delta_prefill = 0;
 
     if (ttft_violated && !tpot_violated) {
-      const double overshoot = (w.p99_ttft_ms - w.ttft_slo_ms) / std::max(w.ttft_slo_ms, 1.0);
-      const int32_t raw_step =
-          std::max<int32_t>(1, static_cast<int32_t>(std::ceil(overshoot * 2.0)));
-      delta_prefill = std::min<int32_t>(raw_step, static_cast<int32_t>(cfg_.max_replica_shift_per_step));
-      act.rationale = "shift_D_to_P: ttft_slo_violated";
+      if (decode_has_headroom) {
+        const double overshoot = (w.p99_ttft_ms - w.ttft_slo_ms) / std::max(w.ttft_slo_ms, 1.0);
+        const int32_t raw_step =
+            std::max<int32_t>(1, static_cast<int32_t>(std::ceil(overshoot * 2.0)));
+        delta_prefill = std::min<int32_t>(
+            raw_step, static_cast<int32_t>(cfg_.max_replica_shift_per_step));
+        act.rationale = "shift_D_to_P: ttft_slo_violated";
+      } else {
+        act.rationale = "hold_ratio: donor_decode_lacks_headroom";
+      }
     } else if (tpot_violated && !ttft_violated) {
-      const double overshoot = (w.p99_tpot_ms - w.tpot_slo_ms) / std::max(w.tpot_slo_ms, 1.0);
-      const int32_t raw_step =
-          std::max<int32_t>(1, static_cast<int32_t>(std::ceil(overshoot * 2.0)));
-      delta_prefill = -std::min<int32_t>(raw_step, static_cast<int32_t>(cfg_.max_replica_shift_per_step));
-      act.rationale = "shift_P_to_D: tpot_slo_violated";
+      if (prefill_has_headroom) {
+        const double overshoot = (w.p99_tpot_ms - w.tpot_slo_ms) / std::max(w.tpot_slo_ms, 1.0);
+        const int32_t raw_step =
+            std::max<int32_t>(1, static_cast<int32_t>(std::ceil(overshoot * 2.0)));
+        delta_prefill = -std::min<int32_t>(
+            raw_step, static_cast<int32_t>(cfg_.max_replica_shift_per_step));
+        act.rationale = "shift_P_to_D: tpot_slo_violated";
+      } else {
+        act.rationale = "hold_ratio: donor_prefill_lacks_headroom";
+      }
     } else if (util_diff > cfg_.util_deadband && decode_has_headroom) {
       delta_prefill = 1;
       act.rationale = "shift_D_to_P: prefill_util_imbalance";

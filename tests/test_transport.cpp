@@ -2,11 +2,16 @@
 #include "kvmesh/wire_protocol.hpp"
 #include "test_framework.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <thread>
@@ -366,6 +371,120 @@ KVMESH_TEST(tcp_kqueue_multithreaded_transfer_and_corruption_rejection) {
   KVMESH_CHECK_EQ(seen.size(), static_cast<size_t>(expected_total));
   KVMESH_CHECK(server.stats().crc_errors >= 1ULL);
 
+  server.stop();
+}
+
+KVMESH_TEST(posix_shm_overflow_and_truncated_segment_safety) {
+  // Reject overflowing slot_capacity (align_up_64 overflow / > kMaxFramePayloadBytes).
+  ShmTransportConfig bad_cfg{};
+  bad_cfg.shm_name = make_unique_shm_name("ovf");
+  bad_cfg.slot_count = 4;
+  bad_cfg.slot_capacity = std::numeric_limits<uint32_t>::max() - 16u;
+  TransportStatus st = TransportStatus::kOk;
+  KVMESH_CHECK(PosixShmTransport::create(bad_cfg, &st) == nullptr);
+  KVMESH_CHECK(st == TransportStatus::kInvalidArgument);
+
+  // Create a 0-byte POSIX SHM segment -> attach() must fail safely without SIGBUS!
+  const std::string trunc_name = make_unique_shm_name("trn");
+  ::shm_unlink(trunc_name.c_str());
+  const int raw_fd = ::shm_open(trunc_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  KVMESH_CHECK(raw_fd >= 0);
+  ::close(raw_fd);
+
+  auto attached = PosixShmTransport::attach(trunc_name, true, &st);
+  KVMESH_CHECK(attached == nullptr);
+  KVMESH_CHECK(st == TransportStatus::kSystemError);
+  ::shm_unlink(trunc_name.c_str());
+
+  // Verify buffered send_chunk/recv_chunk preserve frame_flags and do not
+  // falsely increment zero_copy_sends / zero_copy_recvs.
+  ShmTransportConfig ok_cfg{};
+  ok_cfg.shm_name = make_unique_shm_name("buf");
+  ok_cfg.slot_count = 4;
+  ok_cfg.slot_capacity = 8192;
+  ok_cfg.verify_crc = true;
+  auto shm = PosixShmTransport::create(ok_cfg);
+  KVMESH_CHECK(shm != nullptr);
+
+  auto data = make_pattern(1024, 55);
+  KvLayerChunkHeader meta{};
+  meta.request_id = 7;
+  meta.layer_id = 0;
+  meta.kv_bytes = data.size();
+  KVMESH_CHECK(shm->send_chunk(meta, data, 200ms) == TransportStatus::kOk);
+  KvChunkPacket pkt{};
+  KVMESH_CHECK(shm->recv_chunk(pkt, 200ms) == TransportStatus::kOk);
+  KVMESH_CHECK_EQ(shm->stats().zero_copy_sends, 0ULL);
+  KVMESH_CHECK_EQ(shm->stats().zero_copy_recvs, 0ULL);
+  KVMESH_CHECK((pkt.frame_flags & kFrameFlagVerifyCrc) != 0u);
+  KVMESH_CHECK((pkt.frame_flags & kFrameFlagZeroCopy) == 0u);
+}
+
+KVMESH_TEST(tcp_kqueue_backpressure_and_empty_timeout_status) {
+  TcpTransportConfig scfg{};
+  scfg.host = "127.0.0.1";
+  scfg.port = 0;
+  scfg.verify_crc = true;
+  scfg.max_recv_queue = 4;  // Small queue to exercise real EVFILT_READ pause/resume
+
+  TcpKqueueServer server(scfg);
+  KVMESH_CHECK(server.start() == TransportStatus::kOk);
+
+  // Empty queue recv must return kTimeout, never spurious kOk!
+  KvChunkPacket empty_pkt{};
+  KVMESH_CHECK(server.recv_chunk(empty_pkt, 20ms) == TransportStatus::kTimeout);
+
+  // Concurrent sends over a shared TcpSocketTransport (verifying send_mu_ safety)
+  // while triggering server backpressure high-watermark (> 4 queued frames).
+  auto client = TcpSocketTransport::connect("127.0.0.1", server.bound_port(), 2000ms, true);
+  KVMESH_CHECK(client != nullptr);
+
+  constexpr int kTotal = 20;
+  std::atomic<int> send_errs{0};
+  std::thread t1([&]() {
+    auto p = make_pattern(2048, 1);
+    for (int i = 0; i < kTotal / 2; ++i) {
+      KvLayerChunkHeader m{};
+      m.request_id = 1;
+      m.layer_id = static_cast<uint32_t>(i);
+      m.kv_bytes = p.size();
+      if (client->send_chunk(m, p, 3000ms) != TransportStatus::kOk) {
+        send_errs.fetch_add(1);
+      }
+    }
+  });
+  std::thread t2([&]() {
+    auto p = make_pattern(2048, 2);
+    for (int i = 0; i < kTotal / 2; ++i) {
+      KvLayerChunkHeader m{};
+      m.request_id = 2;
+      m.layer_id = static_cast<uint32_t>(i);
+      m.kv_bytes = p.size();
+      if (client->send_chunk(m, p, 3000ms) != TransportStatus::kOk) {
+        send_errs.fetch_add(1);
+      }
+    }
+  });
+
+  // Pause briefly so server hits max_recv_queue=4 and exercises read pause, then drain all 20.
+  std::this_thread::sleep_for(30ms);
+  int received = 0;
+  bool recv_ok = true;
+  for (int i = 0; i < kTotal; ++i) {
+    KvChunkPacket pkt{};
+    if (server.recv_chunk(pkt, 3000ms) != TransportStatus::kOk) {
+      recv_ok = false;
+      break;
+    }
+    ++received;
+  }
+  t1.join();
+  t2.join();
+
+  KVMESH_CHECK(recv_ok);
+  KVMESH_CHECK_EQ(send_errs.load(), 0);
+  KVMESH_CHECK_EQ(received, kTotal);
+  KVMESH_CHECK_EQ(server.stats().crc_errors, 0ULL);
   server.stop();
 }
 

@@ -3,29 +3,40 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 namespace kvmesh {
 
+#if !defined(__ARM_FEATURE_CRC32)
 namespace {
 
-constexpr std::array<uint32_t, 256> make_crc32_table() noexcept {
-  std::array<uint32_t, 256> table{};
+// Slicing-by-8 IEEE 802.3 CRC32 lookup tables (reflected polynomial 0xEDB88320)
+// for high-throughput portable software fallback on CPUs without ARM CRC32.
+constexpr std::array<std::array<uint32_t, 256>, 8> make_crc32_slice8_tables() noexcept {
+  std::array<std::array<uint32_t, 256>, 8> tables{};
   for (uint32_t i = 0; i < 256; ++i) {
     uint32_t c = i;
     for (int bit = 0; bit < 8; ++bit) {
-      if ((c & 1u) != 0u) {
-        c = 0xEDB88320u ^ (c >> 1u);
-      } else {
-        c >>= 1u;
-      }
+      c = ((c & 1u) != 0u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
     }
-    table[i] = c;
+    tables[0][i] = c;
   }
-  return table;
+  for (uint32_t i = 0; i < 256; ++i) {
+    uint32_t c = tables[0][i];
+    for (size_t t = 1; t < 8; ++t) {
+      c = tables[0][c & 0xFFu] ^ (c >> 8u);
+      tables[t][i] = c;
+    }
+  }
+  return tables;
 }
 
-inline constexpr std::array<uint32_t, 256> kCrc32Table = make_crc32_table();
+inline constexpr auto kCrc32Slice8 = make_crc32_slice8_tables();
 
 }  // namespace
+#endif
 
 std::string_view to_string(WireStatus status) noexcept {
   switch (status) {
@@ -53,9 +64,57 @@ std::string_view to_string(WireStatus status) noexcept {
 
 uint32_t crc32_update(uint32_t running_crc, std::span<const uint8_t> data) noexcept {
   uint32_t c = running_crc ^ 0xFFFFFFFFu;
-  for (uint8_t b : data) {
-    c = kCrc32Table[(c ^ b) & 0xFFu] ^ (c >> 8u);
+  const uint8_t* ptr = data.data();
+  size_t len = data.size();
+
+#if defined(__ARM_FEATURE_CRC32)
+  // Hardware-accelerated IEEE 802.3 CRC32 on ARMv8/Apple Silicon (20+ GB/s).
+  // Uses memcpy into aligned locals so strict-aliasing & alignment are UB-free.
+  while (len >= 8) {
+    uint64_t v = 0;
+    std::memcpy(&v, ptr, sizeof(v));
+    c = __crc32d(c, v);
+    ptr += 8;
+    len -= 8;
   }
+  if (len >= 4) {
+    uint32_t v = 0;
+    std::memcpy(&v, ptr, sizeof(v));
+    c = __crc32w(c, v);
+    ptr += 4;
+    len -= 4;
+  }
+  if (len >= 2) {
+    uint16_t v = 0;
+    std::memcpy(&v, ptr, sizeof(v));
+    c = __crc32h(c, v);
+    ptr += 2;
+    len -= 2;
+  }
+  if (len == 1) {
+    c = __crc32b(c, *ptr);
+  }
+#else
+  while (len >= 8) {
+    const uint32_t lo = decode_le32(ptr) ^ c;
+    const uint32_t hi = decode_le32(ptr + 4);
+    c = kCrc32Slice8[7][lo & 0xFFu] ^
+        kCrc32Slice8[6][(lo >> 8u) & 0xFFu] ^
+        kCrc32Slice8[5][(lo >> 16u) & 0xFFu] ^
+        kCrc32Slice8[4][(lo >> 24u) & 0xFFu] ^
+        kCrc32Slice8[3][hi & 0xFFu] ^
+        kCrc32Slice8[2][(hi >> 8u) & 0xFFu] ^
+        kCrc32Slice8[1][(hi >> 16u) & 0xFFu] ^
+        kCrc32Slice8[0][(hi >> 24u) & 0xFFu];
+    ptr += 8;
+    len -= 8;
+  }
+  while (len > 0) {
+    c = kCrc32Slice8[0][(c ^ *ptr) & 0xFFu] ^ (c >> 8u);
+    ++ptr;
+    --len;
+  }
+#endif
   return c ^ 0xFFFFFFFFu;
 }
 
