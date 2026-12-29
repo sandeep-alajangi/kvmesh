@@ -66,6 +66,7 @@ add_library(kvmesh_core STATIC
     src/transfer/wire_protocol.cpp
     src/transfer/shm_transport.cpp
     src/transfer/tcp_transport.cpp
+    src/transfer/pipelined_transfer.cpp
 )
 
 target_include_directories(kvmesh_core
@@ -86,4 +87,8 @@ if(KVMESH_BUILD_TESTS)
     add_executable(test_transport tests/test_transport.cpp)
     target_link_libraries(test_transport PRIVATE kvmesh_core)
     add_test(NAME test_transport COMMAND test_transport)
+
+    add_executable(test_pipelined_transfer tests/test_pipelined_transfer.cpp)
+    target_link_libraries(test_pipelined_transfer PRIVATE kvmesh_core)
+    add_test(NAME test_pipelined_transfer COMMAND test_pipelined_transfer)
 endif()
