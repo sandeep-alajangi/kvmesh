@@ -69,6 +69,8 @@ add_library(kvmesh_core STATIC
     src/transfer/pipelined_transfer.cpp
     src/router/prefix_router.cpp
     src/tiers/tiered_kv_store.cpp
+    src/telemetry_sidecar/lineage_sidecar.cpp
+    src/tuner/goodput_tuner.cpp
 )
 
 target_include_directories(kvmesh_core
@@ -101,4 +103,8 @@ if(KVMESH_BUILD_TESTS)
     add_executable(test_tiered_store tests/test_tiered_store.cpp)
     target_link_libraries(test_tiered_store PRIVATE kvmesh_core)
     add_test(NAME test_tiered_store COMMAND test_tiered_store)
+
+    add_executable(test_sidecar_tuner tests/test_sidecar_tuner.cpp)
+    target_link_libraries(test_sidecar_tuner PRIVATE kvmesh_core)
+    add_test(NAME test_sidecar_tuner COMMAND test_sidecar_tuner)
 endif()
