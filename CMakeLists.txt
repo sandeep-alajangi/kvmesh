@@ -71,6 +71,8 @@ add_library(kvmesh_core STATIC
     src/tiers/tiered_kv_store.cpp
     src/telemetry_sidecar/lineage_sidecar.cpp
     src/tuner/goodput_tuner.cpp
+    src/sim/cluster_sim.cpp
+    src/chaos/chaos_harness.cpp
 )
 
 target_include_directories(kvmesh_core
@@ -108,4 +110,13 @@ if(KVMESH_BUILD_TESTS)
     add_executable(test_sidecar_tuner tests/test_sidecar_tuner.cpp)
     target_link_libraries(test_sidecar_tuner PRIVATE kvmesh_core)
     add_test(NAME test_sidecar_tuner COMMAND test_sidecar_tuner)
+
+    add_executable(test_sim_chaos tests/test_sim_chaos.cpp)
+    target_link_libraries(test_sim_chaos PRIVATE kvmesh_core)
+    target_include_directories(test_sim_chaos PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME test_sim_chaos COMMAND test_sim_chaos)
 endif()
+
+add_executable(kvmesh_bench benchmarks/kvmesh_bench.cpp)
+target_link_libraries(kvmesh_bench PRIVATE kvmesh_core)
+target_include_directories(kvmesh_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

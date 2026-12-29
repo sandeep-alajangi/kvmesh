@@ -1,0 +1,77 @@
+{
+  "hardware": "Apple M5 Pro (18 cores, 48 GB unified memory, macOS arm64)",
+  "transport": {
+    "posix_shm_chunk_bytes": 2097152,
+    "posix_shm_zero_copy_no_crc_gbps": 41.950,
+    "posix_shm_zero_copy_crc_gbps": 8.220,
+    "posix_shm_p50_us": 16.937,
+    "posix_shm_p99_us": 37.181,
+    "tcp_kqueue_chunk_bytes": 524288,
+    "tcp_kqueue_4stream_no_crc_gbps": 6.692,
+    "tcp_kqueue_4stream_crc_gbps": 4.671
+  },
+  "pipelined_transfer": {
+    "model": "Qwen2.5-1.5B (28 layers, L=512, 14 MiB total KV)",
+    "bulk_wall_ms": 89.560,
+    "bulk_exposed_transfer_ms": 39.664,
+    "bulk_overlap_pct": 0.000,
+    "pipelined_wall_ms": 56.039,
+    "pipelined_exposed_transfer_ms": 1.547,
+    "pipelined_overlap_pct": 96.097,
+    "ttft_reduction_pct": 37.429
+  },
+  "tiered_kv_store": {
+    "block_bytes": 262144,
+    "tier0_device_p50_us": 3.229,
+    "tier0_device_p99_us": 3.679,
+    "tier1_host_ram_p50_us": 3.271,
+    "tier1_host_ram_p99_us": 3.553,
+    "tier2_nvme_nocache_p50_us": 180.041,
+    "tier2_nvme_nocache_p99_us": 2200.206,
+    "prefetched_tier0_p50_us": 3.708,
+    "nvme_read_mbps": 853.332,
+    "prefetch_speedup_x": 48.555,
+    "qwen15b_crossover_l_star_tokens": 81387.269,
+    "llama70b_crossover_l_star_tokens": 1.936
+  },
+  "lineage_sidecar": {
+    "events_ingested": 250000,
+    "throughput_events_per_sec": 15051551.866,
+    "event_dedup_ratio": 2500.000,
+    "byte_compression_ratio": 2000.000,
+    "spsc_push_pop_ns": 1.801,
+    "hot_path_overhead_pct": 0.217,
+    "perfetto_trace_bytes": 178851
+  },
+  "chaos": {
+    "worker_kill_completed": 24,
+    "worker_kill_lost_responses": 0,
+    "worker_kill_migrated": 24,
+    "worker_kill_avg_migration_ms": 0.027,
+    "worker_kill_max_migration_ms": 0.088,
+    "straggler_rr_p99_ms": 92.820,
+    "straggler_locality_p99_ms": 18.820,
+    "straggler_rr_hits": 40,
+    "straggler_locality_hits": 2,
+    "straggler_hotspot_sheds": 1,
+    "throttle_healthy_avg_ms": 5.856,
+    "throttle_fallback_avg_ms": 5.762,
+    "throttle_without_fallback_est_ms": 92.381
+  },
+  "fleet_sim_256gpu": {
+    "colocated_round_robin": {"prefill_gpus": 256, "decode_gpus": 256, "goodput_rps": 0.000, "slo_attainment_pct": 0.000, "goodput_per_gpu_dollar": 0.000, "ttft_p50_ms": 142.788, "ttft_p99_ms": 325.549, "tpot_p50_ms": 50.479, "tpot_p99_ms": 82.439, "prefix_hit_pct": 36.660, "hotspot_sheds": 0},
+    "colocated_prefix_locality": {"prefill_gpus": 256, "decode_gpus": 256, "goodput_rps": 1458.075, "slo_attainment_pct": 45.250, "goodput_per_gpu_dollar": 5126.044, "ttft_p50_ms": 38.035, "ttft_p99_ms": 157.366, "tpot_p50_ms": 14.992, "tpot_p99_ms": 58.697, "prefix_hit_pct": 78.513, "hotspot_sheds": 2357},
+    "disagg_96p_160d_round_robin": {"prefill_gpus": 96, "decode_gpus": 160, "goodput_rps": 104.724, "slo_attainment_pct": 3.250, "goodput_per_gpu_dollar": 368.169, "ttft_p50_ms": 914.544, "ttft_p99_ms": 1526.350, "tpot_p50_ms": 6.520, "tpot_p99_ms": 7.287, "prefix_hit_pct": 50.021, "hotspot_sheds": 0},
+    "disagg_96p_160d_p2c": {"prefill_gpus": 96, "decode_gpus": 160, "goodput_rps": 98.279, "slo_attainment_pct": 3.050, "goodput_per_gpu_dollar": 345.512, "ttft_p50_ms": 944.105, "ttft_p99_ms": 1307.902, "tpot_p50_ms": 6.713, "tpot_p99_ms": 7.746, "prefix_hit_pct": 49.920, "hotspot_sheds": 0},
+    "disagg_96p_160d_prefix_locality": {"prefill_gpus": 96, "decode_gpus": 160, "goodput_rps": 3221.191, "slo_attainment_pct": 99.967, "goodput_per_gpu_dollar": 11324.498, "ttft_p50_ms": 32.224, "ttft_p99_ms": 143.729, "tpot_p50_ms": 7.188, "tpot_p99_ms": 8.650, "prefix_hit_pct": 80.676, "hotspot_sheds": 1901},
+    "pd_ratio_sweep": [
+      {"prefill_gpus": 32, "decode_gpus": 224, "goodput_rps": 55.316, "slo_attainment_pct": 1.717, "goodput_per_gpu_dollar": 194.469, "ttft_p99_ms": 1363.536, "tpot_p99_ms": 6.747, "prefix_hit_pct": 82.809},
+      {"prefill_gpus": 64, "decode_gpus": 192, "goodput_rps": 3001.003, "slo_attainment_pct": 93.133, "goodput_per_gpu_dollar": 10550.399, "ttft_p99_ms": 216.246, "tpot_p99_ms": 8.100, "prefix_hit_pct": 81.268},
+      {"prefill_gpus": 96, "decode_gpus": 160, "goodput_rps": 3221.191, "slo_attainment_pct": 99.967, "goodput_per_gpu_dollar": 11324.498, "ttft_p99_ms": 143.729, "tpot_p99_ms": 8.650, "prefix_hit_pct": 80.676},
+      {"prefill_gpus": 128, "decode_gpus": 128, "goodput_rps": 3222.265, "slo_attainment_pct": 100.000, "goodput_per_gpu_dollar": 11328.274, "ttft_p99_ms": 128.577, "tpot_p99_ms": 9.643, "prefix_hit_pct": 80.250},
+      {"prefill_gpus": 160, "decode_gpus": 96, "goodput_rps": 3222.265, "slo_attainment_pct": 100.000, "goodput_per_gpu_dollar": 11328.274, "ttft_p99_ms": 109.770, "tpot_p99_ms": 11.333, "prefix_hit_pct": 80.447},
+      {"prefill_gpus": 192, "decode_gpus": 64, "goodput_rps": 2840.963, "slo_attainment_pct": 88.167, "goodput_per_gpu_dollar": 9987.762, "ttft_p99_ms": 108.767, "tpot_p99_ms": 14.841, "prefix_hit_pct": 80.300},
+      {"prefill_gpus": 224, "decode_gpus": 32, "goodput_rps": 1290.517, "slo_attainment_pct": 40.050, "goodput_per_gpu_dollar": 4536.974, "ttft_p99_ms": 109.252, "tpot_p99_ms": 25.737, "prefix_hit_pct": 80.310}
+    ]
+  }
+}
