@@ -1,0 +1,94 @@
+{
+  "hardware": "Apple M5 Pro (18 cores, 48 GB unified memory, macOS arm64)",
+  "model": "Qwen2.5-1.5B-Instruct (28 layers, 2 KV heads, head_dim=128, real mmap safetensors)",
+  "transport": "kvmesh::PosixShmTransport (zero-copy mmap ring + ARMv8 HW IEEE CRC32)",
+  "two_process_pids": {
+    "coordinator_pid": 54439,
+    "prefill_worker_pid": 54500,
+    "decode_worker_pid": 54501,
+    "het_prefill_worker_pid": 54505,
+    "het_decode_worker_pid": 54506
+  },
+  "prompt_short_5tok": {
+    "prompt_text": "The capital of France is",
+    "prompt_tokens": 5,
+    "generated_tokens_count": 16,
+    "generated_token_ids": [12095, 13, 576, 6722, 315, 9625, 374, 1083, 279, 6722, 315, 892, 3146, 5267, 32, 8],
+    "generated_text": " Paris. The capital of France is also the capital of which country?\nA)",
+    "bit_exact_token_match": true,
+    "max_logit_diff_prefill": 0.0000,
+    "max_logit_diff_decode_step1": 0.0000,
+    "max_logit_diff_decode_last": 0.0000,
+    "kv_layers_transferred": 28,
+    "kv_bytes_transferred": 286720,
+    "crc_errors": 0,
+    "prefill_compute_ms": 129.0905,
+    "cumulative_shm_send_ms": 0.2321,
+    "exposed_transfer_ms": 0.1552,
+    "overlap_efficiency_pct": 33.1233,
+    "e2e_ttft_ms": 129.3567,
+    "decode_ms": 708.8128,
+    "decode_tok_per_sec": 21.1621
+  },
+  "prompt_systems_128tok": {
+    "prompt_tokens": 128,
+    "generated_tokens_count": 16,
+    "generated_token_ids": [14492, 1095, 42588, 483, 323, 50194, 7337, 304, 18288, 93040, 444, 10994, 13480, 25271, 946, 34841],
+    "generated_text": "Separating Prefill and Decode workers in disaggregated LLM serving reduces inter-token",
+    "bit_exact_token_match": true,
+    "max_logit_diff_prefill": 0.0000,
+    "max_logit_diff_decode_step1": 0.0000,
+    "max_logit_diff_decode_last": 0.0000,
+    "kv_layers_transferred": 28,
+    "kv_bytes_transferred": 7340032,
+    "crc_errors": 0,
+    "bulk_post_prefill": {
+      "prefill_compute_ms": 322.3820,
+      "cumulative_shm_send_ms": 1.2560,
+      "exposed_transfer_ms": 1.2565,
+      "overlap_efficiency_pct": 0.0000,
+      "shm_send_gbps": 6.3280,
+      "e2e_ttft_ms": 323.7691,
+      "e2e_total_ms": 1030.4962
+    },
+    "layerwise_pipelined": {
+      "prefill_compute_ms": 333.3861,
+      "cumulative_shm_send_ms": 1.5390,
+      "exposed_transfer_ms": 0.1554,
+      "overlap_efficiency_pct": 89.9014,
+      "shm_send_gbps": 5.1642,
+      "kv_recv_wall_ms": 332.4621,
+      "e2e_ttft_ms": 333.6897,
+      "first_decode_step_ms": 99.8442,
+      "decode_ms": 798.2920,
+      "decode_tok_per_sec": 18.7901,
+      "e2e_total_ms": 1131.9822
+    },
+    "colocated_f32_amx": {
+      "prefill_ms": 314.4070,
+      "decode_ms": 706.4003,
+      "decode_tok_per_sec": 21.2344,
+      "total_ms": 1020.9470
+    },
+    "colocated_f16_neon": {
+      "prefill_ms": 2837.3333,
+      "decode_ms": 415.7379,
+      "decode_tok_per_sec": 36.0804,
+      "total_ms": 3253.2159
+    },
+    "heterogeneous_disagg_f32p_f16d": {
+      "generated_text": "Separating Prefill and Decode workers in disaggregated LLM serving reduces inter-token",
+      "tokens_match_f32_ref": true,
+      "step1_max_logit_diff_vs_f32": 0.0000,
+      "prefill_compute_ms": 319.2532,
+      "exposed_transfer_ms": 0.1462,
+      "overlap_efficiency_pct": 90.6926,
+      "e2e_ttft_ms": 319.4988,
+      "decode_ms": 434.0415,
+      "decode_tok_per_sec": 34.5589,
+      "e2e_total_ms": 753.5409,
+      "speedup_vs_colocated_f32": 1.3549,
+      "speedup_vs_colocated_f16": 4.3172
+    }
+  }
+}

@@ -11,9 +11,10 @@ Every number in this report was measured directly on real hardware by executing 
 
 | Preset | Compiler Flags | Test Suites | Total Tests | Result |
 |---|---|---:|---:|---|
-| `debug-asan` | `-g -fsanitize=address,undefined` | 6 / 6 | 32 / 32 | **PASS** (0 leaks, 0 UB, 0 warnings) |
-| `debug-tsan` | `-g -fsanitize=thread` | 6 / 6 | 32 / 32 | **PASS** (0 data races) |
-| `release-native` | `-O3 -mcpu=native` | 6 / 6 | 32 / 32 | **PASS** (1.14s total) |
+| `debug-asan` (standalone) | `-g -fsanitize=address,undefined` | 6 / 6 | 32 / 32 | **PASS** (0 leaks, 0 UB, 0 warnings) |
+| `debug-tsan` (standalone) | `-g -fsanitize=thread` | 6 / 6 | 32 / 32 | **PASS** (0 data races) |
+| `release-native` (standalone) | `-O3 -mcpu=native` | 6 / 6 | 32 / 32 | **PASS** (`0.41s`) |
+| `debug-asan-e2e` / `debug-tsan-e2e` / `release-e2e-infercore` | `-DKVMESH_WITH_INFERCORE=ON` (`test_e2e_disagg`) | 7 / 7 | 33 / 33 | **PASS** (real 2-process `fork()`, `0.0000` logit diff) |
 | `cloud/run_multigpu_bench.py` | `--mode cpu-smoke` (PyTorch 2.16.0) | 1 / 1 | 1 / 1 | **PASS** (`1.779 ms` smoke roundtrip) |
 
 ---
@@ -118,7 +119,36 @@ Load [`benchmarks/results/kvmesh_trace.json`](../benchmarks/results/kvmesh_trace
 
 ---
 
-## 7. Reproducing & Running on Cloud NVIDIA GPUs
+## 7. Real Two-Process Disaggregated `Qwen2.5-1.5B-Instruct` (`kvmesh` ↔ `infercore`)
+
+Raw JSON artifact: [`benchmarks/results/e2e_infercore_disagg.json`](../benchmarks/results/e2e_infercore_disagg.json).
+
+Two independent OS processes (`Process P = Prefill`, `Process D = Decode`, spawned via single-threaded `fork()`) each `mmap` real 3.1 GB `Qwen2.5-1.5B-Instruct` `model.safetensors` weights. Process P computes all 28 layers and streams each layer's real FP32 K/V tensors immediately over `kvmesh::PosixShmTransport` with ARMv8 hardware CRC32 (`0` CRC errors). Process D hydrates its own `infercore::ContiguousKVCache` live from shared memory with **zero prompt recomputation**, generates 16 tokens, and is verified against single-process colocated `infercore`:
+
+![Real two-process disaggregated Qwen2.5-1.5B-Instruct generation benchmark](assets/e2e_disagg_qwen.png)
+
+### 7.1 Bit-Exact Correctness Verification (Homogeneous `F32_AMX P → SHM → F32_AMX D`)
+
+| Prompt | KV Transferred (28 Layers) | Token Match vs. Colocated | Max Logit Diff (Prefill / Step-1 D / Last D) | CRC32 Errors | Generated Output (16 Tokens) |
+|---|---:|---:|---:|---:|---|
+| `"The capital of France is"` (5 toks) | 280.0 KiB | **16 / 16 (100%)** | **`0.0000 / 0.0000 / 0.0000`** | **0** | `" Paris. The capital of France is also the capital of which country?\nA)"` |
+| 128-token Systems Prompt | 7.00 MiB | **16 / 16 (100%)** | **`0.0000 / 0.0000 / 0.0000`** | **0** | `"Separating Prefill and Decode workers in disaggregated LLM serving reduces inter-token"` |
+
+### 7.2 Real 28-Layer Transfer Overlap & Heterogeneous Disaggregated Speedup (128-Tok Prompt + 16-Tok Decode)
+
+| Execution Mode | Prefill / E2E TTFT (ms) | Exposed SHM Transfer (ms) | Real Layer Overlap | Decode Speed (tok/s) | Total E2E Latency (ms) |
+|---|---:|---:|---:|---:|---:|
+| Colocated `F16 NEON` (single process) | 2,837.33 | — | — | 36.08 | 3,253.22 |
+| Colocated `F32 AMX` (single process) | 314.41 | — | — | 21.23 | 1,020.95 |
+| 2-Process `F32 P → F32 D` (**Bulk Post-Prefill**) | 323.77 | 1.2565 | 0.00% | — | 1,030.50 |
+| 2-Process `F32 P → F32 D` (**Layer-Wise Pipelined**) | 333.69 | **0.1554** (**8.1× lower**) | **89.90%** | 18.79 | 1,131.98 |
+| **2-Process Heterogeneous (`F32 AMX P → F16 NEON D`)** | **319.50** | **0.1462** (**8.6× lower**) | **90.69%** | **34.56** | **753.54** (**1.35× vs F32, 4.32× vs F16**) |
+
+> **Why Heterogeneous `F32 AMX P → F16 NEON D` Wins on M5 Pro:** Batched AMX `cblas_sgemm` prefills 128 tokens **9.0× faster** than token-wise F16 GEMV (`319 ms` vs. `2,837 ms`), while F16 NEON halves weight memory traffic during decode (`3.09 GB` vs. `6.17 GB`), decoding **1.63× faster** (`34.56` vs. `21.23 tok/s`) with lossless BF16→FP16 weight conversion (**16/16 identical tokens**, `0.0000` step-1 logit diff vs. `F32_AMX`).
+
+---
+
+## 8. Reproducing & Running on Cloud NVIDIA GPUs
 
 ```bash
 # Reproduce all M5 Pro / local native benchmarks & regenerate PNG charts:

@@ -41,6 +41,45 @@
         "KVMESH_ENABLE_TSAN": "OFF",
         "KVMESH_ENABLE_NATIVE": "ON"
       }
+    },
+    {
+      "name": "release-e2e-infercore",
+      "displayName": "Release + Native + Real Two-Process infercore E2E",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release-e2e-infercore",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "KVMESH_ENABLE_ASAN": "OFF",
+        "KVMESH_ENABLE_TSAN": "OFF",
+        "KVMESH_ENABLE_NATIVE": "ON",
+        "KVMESH_WITH_INFERCORE": "ON"
+      }
+    },
+    {
+      "name": "debug-asan-e2e",
+      "displayName": "Debug + ASan/UBSan + Real Two-Process infercore E2E",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug-asan-e2e",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "KVMESH_ENABLE_ASAN": "ON",
+        "KVMESH_ENABLE_TSAN": "OFF",
+        "KVMESH_ENABLE_NATIVE": "OFF",
+        "KVMESH_WITH_INFERCORE": "ON"
+      }
+    },
+    {
+      "name": "debug-tsan-e2e",
+      "displayName": "Debug + TSan + Real Two-Process infercore E2E",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug-tsan-e2e",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "KVMESH_ENABLE_ASAN": "OFF",
+        "KVMESH_ENABLE_TSAN": "ON",
+        "KVMESH_ENABLE_NATIVE": "OFF",
+        "KVMESH_WITH_INFERCORE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -55,6 +94,18 @@
     {
       "name": "release-native",
       "configurePreset": "release-native"
+    },
+    {
+      "name": "release-e2e-infercore",
+      "configurePreset": "release-e2e-infercore"
+    },
+    {
+      "name": "debug-asan-e2e",
+      "configurePreset": "debug-asan-e2e"
+    },
+    {
+      "name": "debug-tsan-e2e",
+      "configurePreset": "debug-tsan-e2e"
     }
   ],
   "testPresets": [
@@ -75,6 +126,27 @@
     {
       "name": "release-native",
       "configurePreset": "release-native",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "release-e2e-infercore",
+      "configurePreset": "release-e2e-infercore",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug-asan-e2e",
+      "configurePreset": "debug-asan-e2e",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug-tsan-e2e",
+      "configurePreset": "debug-tsan-e2e",
       "output": {
         "outputOnFailure": true
       }

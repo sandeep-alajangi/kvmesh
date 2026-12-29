@@ -10,6 +10,8 @@ option(KVMESH_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitize
 option(KVMESH_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(KVMESH_ENABLE_NATIVE "Enable native CPU optimizations (-O3 -mcpu=native)" OFF)
 option(KVMESH_BUILD_TESTS "Build kvmesh unit and integration tests" ON)
+option(KVMESH_WITH_INFERCORE "Build real two-process kvmesh <-> infercore disaggregated E2E demo & test" OFF)
+set(KVMESH_INFERCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../infercore" CACHE PATH "Path to sibling infercore checkout")
 
 if(KVMESH_ENABLE_ASAN AND KVMESH_ENABLE_TSAN)
     message(FATAL_ERROR "Cannot enable both ASan and TSan simultaneously.")
@@ -120,3 +122,34 @@ endif()
 add_executable(kvmesh_bench benchmarks/kvmesh_bench.cpp)
 target_link_libraries(kvmesh_bench PRIVATE kvmesh_core)
 target_include_directories(kvmesh_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# Optional real two-process kvmesh <-> infercore disaggregated serving targets.
+# kvmesh remains 100% standalone when KVMESH_WITH_INFERCORE=OFF or infercore is absent.
+if(KVMESH_WITH_INFERCORE)
+    if(EXISTS "${KVMESH_INFERCORE_DIR}/CMakeLists.txt")
+        if(APPLE)
+            enable_language(OBJCXX)
+            set(CMAKE_OBJCXX_STANDARD 20)
+            set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+        endif()
+        set(INFERCORE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(INFERCORE_ENABLE_ASAN ${KVMESH_ENABLE_ASAN} CACHE BOOL "" FORCE)
+        set(INFERCORE_ENABLE_TSAN ${KVMESH_ENABLE_TSAN} CACHE BOOL "" FORCE)
+        set(INFERCORE_NATIVE_OPT ${KVMESH_ENABLE_NATIVE} CACHE BOOL "" FORCE)
+
+        add_subdirectory("${KVMESH_INFERCORE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/infercore_ext" EXCLUDE_FROM_ALL)
+
+        add_executable(kvmesh_e2e_disagg benchmarks/kvmesh_e2e_disagg.cpp)
+        target_link_libraries(kvmesh_e2e_disagg PRIVATE kvmesh_core infercore_runtime)
+        target_include_directories(kvmesh_e2e_disagg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+        if(KVMESH_BUILD_TESTS)
+            add_executable(test_e2e_disagg tests/test_e2e_disagg.cpp)
+            target_link_libraries(test_e2e_disagg PRIVATE kvmesh_core infercore_runtime)
+            target_include_directories(test_e2e_disagg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            add_test(NAME test_e2e_disagg COMMAND test_e2e_disagg)
+        endif()
+    else()
+        message(WARNING "KVMESH_WITH_INFERCORE=ON but infercore was not found at ${KVMESH_INFERCORE_DIR}; skipping E2E targets.")
+    endif()
+endif()

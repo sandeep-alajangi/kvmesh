@@ -297,9 +297,103 @@ def plot_pd_ratio_sweep(data: dict, out_dir: Path) -> None:
     plt.close(fig)
 
 
+def plot_e2e_disagg_qwen(e2e_path: Path, out_dir: Path) -> None:
+    if not e2e_path.exists():
+        return
+    d = json.loads(e2e_path.read_text(encoding="utf-8"))
+    s = d["prompt_systems_128tok"]
+    bulk = s["bulk_post_prefill"]
+    pipe = s["layerwise_pipelined"]
+    c_f32 = s["colocated_f32_amx"]
+    c_f16 = s["colocated_f16_neon"]
+    het = s["heterogeneous_disagg_f32p_f16d"]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.0), dpi=200)
+    fig.subplots_adjust(wspace=0.28, top=0.81, bottom=0.19, left=0.07, right=0.96)
+    fig.suptitle(
+        "Real Two-Process Disaggregated Qwen2.5-1.5B-Instruct (kvmesh POSIX SHM + HW CRC32 ↔ infercore)",
+        fontsize=12.6,
+        fontweight="bold",
+        color="#f0f6fc",
+    )
+
+    # Panel 1: Exposed SHM KV Transfer Latency (Bulk vs. Layer-Wise Pipelined on 28 real layers = 7.0 MiB KV)
+    m_labels = ["Bulk Post-Prefill\n(0% overlap)", "Layer-Wise Pipelined\n(89.9% overlap)", "Heterogeneous Pipelined\n(90.7% overlap)"]
+    exposed = [
+        bulk["exposed_transfer_ms"],
+        pipe["exposed_transfer_ms"],
+        het["exposed_transfer_ms"],
+    ]
+    colors1 = ["#f85149", "#3fb950", "#58a6ff"]
+    x1 = np.arange(len(m_labels))
+    bars1 = ax1.bar(x1, exposed, width=0.52, color=colors1)
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(m_labels, fontsize=9.2)
+    ax1.set_ylabel("Exposed Cross-Process SHM Transfer (ms)")
+    ax1.set_title("28 Real Layers (7.0 MiB FP32 KV, 0 CRC Errors)")
+    ax1.set_ylim(0, max(exposed) * 1.32)
+    ax1.grid(axis="y", linestyle="--")
+
+    for i, (b, v) in enumerate(zip(bars1, exposed)):
+        suffix = "" if i == 0 else f"\n({bulk['exposed_transfer_ms'] / max(v, 1e-6):.1f}× lower)"
+        ax1.text(
+            b.get_x() + b.get_width() / 2.0,
+            v + 0.04,
+            f"{v:.3f} ms{suffix}",
+            ha="center",
+            va="bottom",
+            fontsize=9.0,
+            fontweight="bold",
+            color="#56d364" if i > 0 else "#ffa198",
+        )
+
+    # Panel 2: End-to-End 128-Prompt + 16-Token Generation Latency (Prefill + Decode Breakdown)
+    c_labels = [
+        "Colocated\nF16 NEON",
+        "Colocated\nF32 AMX",
+        "2-Process Disagg\nF32 P → F32 D\n(BIT-EXACT 0.0 diff)",
+        "2-Process Disagg\nF32 P → F16 D\n(Heterogeneous)",
+    ]
+    prefill_ms = [c_f16["prefill_ms"], c_f32["prefill_ms"], pipe["e2e_ttft_ms"], het["e2e_ttft_ms"]]
+    decode_ms = [c_f16["decode_ms"], c_f32["decode_ms"], pipe["decode_ms"], het["decode_ms"]]
+    totals = [c_f16["total_ms"], c_f32["total_ms"], pipe["e2e_total_ms"], het["e2e_total_ms"]]
+
+    x2 = np.arange(len(c_labels))
+    w = 0.54
+    ax2.bar(x2, prefill_ms, width=w, label="Prefill + KV Handoff (TTFT)", color="#388bfd")
+    ax2.bar(x2, decode_ms, width=w, bottom=prefill_ms, label="16-Token Decode (Process D)", color="#a371f7")
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels(c_labels, fontsize=8.6)
+    ax2.set_ylabel("End-to-End Request Latency (ms)")
+    ax2.set_title("128-Tok Prompt + 16-Tok Decode (16/16 Exact Tokens)")
+    ax2.set_ylim(0, max(totals) * 1.18)
+    ax2.grid(axis="y", linestyle="--")
+    ax2.legend(loc="upper right", frameon=True, facecolor="#0d1117", edgecolor="#30363d", fontsize=8.5)
+
+    for i, tot in enumerate(totals):
+        extra = ""
+        if i == 3:
+            extra = f"\n({het['speedup_vs_colocated_f32']:.2f}× vs F32\n{het['speedup_vs_colocated_f16']:.2f}× vs F16)"
+        ax2.text(
+            x2[i],
+            tot + 75,
+            f"{tot:.0f} ms{extra}",
+            ha="center",
+            va="bottom",
+            fontsize=8.4,
+            fontweight="bold",
+            color="#56d364" if i == 3 else "#e6edf3",
+        )
+
+    out_path = out_dir / "e2e_disagg_qwen.png"
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
 def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     summary_path = repo / "benchmarks" / "results" / "summary.json"
+    e2e_path = repo / "benchmarks" / "results" / "e2e_infercore_disagg.json"
     out_dir = repo / "docs" / "assets"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -308,7 +402,8 @@ def main() -> None:
     plot_pipelined_and_tiers(data, out_dir)
     plot_routing_and_disagg(data, out_dir)
     plot_pd_ratio_sweep(data, out_dir)
-    print(f"Generated 3 benchmark charts in {out_dir}")
+    plot_e2e_disagg_qwen(e2e_path, out_dir)
+    print(f"Generated benchmark charts in {out_dir}")
 
 
 if __name__ == "__main__":
