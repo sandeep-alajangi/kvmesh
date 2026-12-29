@@ -1,0 +1,48 @@
+{
+  "hardware": "Linux x86_64 · 4-core Intel Xeon @ 2.30 GHz (AVX2/FMA/F16C) · 15 GiB RAM",
+  "note": "Measured on CPU-only Linux x86_64 VM; existing Apple M5 Pro benchmarks in summary.json and e2e_infercore_disagg.json are untouched.",
+  "rdma_ucx_transport": {
+    "active_backend": "rdma_verbs_loopback",
+    "compile_time_has_ucx": false,
+    "compile_time_has_ibverbs": false,
+    "mr_register_deregister_ns": 732.5076,
+    "chunk_bytes": 2097152,
+    "rdma_write_zero_copy_no_crc_gbps": 1.3087,
+    "rdma_write_zero_copy_crc_gbps": 0.4695,
+    "rdma_write_p50_us": 320.9130,
+    "rdma_write_p99_us": 4494.4312,
+    "pipelined_28layer_bulk_wall_ms": 141.8645,
+    "pipelined_28layer_bulk_exposed_ms": 76.1699,
+    "pipelined_28layer_wall_ms": 58.5707,
+    "pipelined_28layer_exposed_ms": 3.8499,
+    "pipelined_28layer_overlap_pct": 92.0980,
+    "pipelined_28layer_ttft_reduction_pct": 58.7136
+  },
+  "wire_kv_quantization": {
+    "group_size": 128,
+    "kernel_bench_4mib_f32": [
+      {"precision": "fp32", "raw_bytes": 4194304, "wire_bytes": 4194304, "compression_ratio": 1.0000, "quant_f32_gbps": 5.6805, "dequant_f32_gbps": 8.8455, "max_abs_err": 0.0000, "rmse": 0.0000, "cosine_similarity": 1.000000},
+      {"precision": "fp16", "raw_bytes": 4194304, "wire_bytes": 2097152, "compression_ratio": 2.0000, "quant_f32_gbps": 4.7713, "dequant_f32_gbps": 7.0246, "max_abs_err": 0.0071, "rmse": 0.0002, "cosine_similarity": 1.000000},
+      {"precision": "bf16", "raw_bytes": 4194304, "wire_bytes": 2097152, "compression_ratio": 2.0000, "quant_f32_gbps": 5.3379, "dequant_f32_gbps": 9.2340, "max_abs_err": 0.0608, "rmse": 0.0016, "cosine_similarity": 0.999999},
+      {"precision": "fp8_e4m3", "raw_bytes": 4194304, "wire_bytes": 1081360, "compression_ratio": 3.8787, "quant_f32_gbps": 1.9445, "dequant_f32_gbps": 6.9872, "max_abs_err": 0.5089, "rmse": 0.0229, "cosine_similarity": 0.999732}
+    ],
+    "long_context_wire_mb": {
+      "qwen2_5_1_5b_32k": {"fp32_mb": 1792.0000, "fp16_mb": 896.0000, "bf16_mb": 896.0000, "fp8_e4m3_mb": 462.0004},
+      "qwen2_5_1_5b_128k": {"fp32_mb": 7168.0000, "fp16_mb": 3584.0000, "bf16_mb": 3584.0000, "fp8_e4m3_mb": 1848.0004},
+      "llama3_8b_32k": {"fp32_mb": 8192.0000, "fp16_mb": 4096.0000, "bf16_mb": 4096.0000, "fp8_e4m3_mb": 2112.0005},
+      "llama3_8b_128k": {"fp32_mb": 32768.0000, "fp16_mb": 16384.0000, "bf16_mb": 16384.0000, "fp8_e4m3_mb": 8448.0005}
+    },
+    "e2e_pipelined_1gbps_rdma_28mib": [
+      {"precision": "fp32", "raw_kv_bytes": 29360128, "wire_kv_bytes": 29360128, "compression_ratio": 1.0000, "wall_ms": 134.3330, "transfer_ms": 128.8867, "effective_f32_gbps": 0.2186, "speedup_vs_fp32": 1.0000, "cosine_similarity": 1.000000},
+      {"precision": "fp16", "raw_kv_bytes": 29360128, "wire_kv_bytes": 14680064, "compression_ratio": 2.0000, "wall_ms": 59.0288, "transfer_ms": 54.7026, "effective_f32_gbps": 0.4974, "speedup_vs_fp32": 2.2757, "cosine_similarity": 1.000000},
+      {"precision": "bf16", "raw_kv_bytes": 29360128, "wire_kv_bytes": 14680064, "compression_ratio": 2.0000, "wall_ms": 56.1900, "transfer_ms": 55.8936, "effective_f32_gbps": 0.5225, "speedup_vs_fp32": 2.3907, "cosine_similarity": 0.999999},
+      {"precision": "fp8_e4m3", "raw_kv_bytes": 29360128, "wire_kv_bytes": 7569856, "compression_ratio": 3.8786, "wall_ms": 74.5145, "transfer_ms": 62.2387, "effective_f32_gbps": 0.3940, "speedup_vs_fp32": 1.8028, "cosine_similarity": 0.999729}
+    ],
+    "e2e_pipelined_tcp_loopback_crc32_32mib": [
+      {"precision": "fp32", "raw_kv_bytes": 33554432, "wire_kv_bytes": 33554432, "compression_ratio": 1.0000, "wall_ms": 194.3467, "transfer_ms": 72.3101, "effective_f32_gbps": 0.1727, "speedup_vs_fp32": 1.0000, "cosine_similarity": 1.000000},
+      {"precision": "fp16", "raw_kv_bytes": 33554432, "wire_kv_bytes": 16777216, "compression_ratio": 2.0000, "wall_ms": 77.9303, "transfer_ms": 64.5657, "effective_f32_gbps": 0.4306, "speedup_vs_fp32": 2.4939, "cosine_similarity": 1.000000},
+      {"precision": "bf16", "raw_kv_bytes": 33554432, "wire_kv_bytes": 16777216, "compression_ratio": 2.0000, "wall_ms": 51.6633, "transfer_ms": 46.3301, "effective_f32_gbps": 0.6495, "speedup_vs_fp32": 3.7618, "cosine_similarity": 0.999999},
+      {"precision": "fp8_e4m3", "raw_kv_bytes": 33554432, "wire_kv_bytes": 8651008, "compression_ratio": 3.8787, "wall_ms": 50.2874, "transfer_ms": 46.4682, "effective_f32_gbps": 0.6673, "speedup_vs_fp32": 3.8647, "cosine_similarity": 0.999733}
+    ]
+  }
+}

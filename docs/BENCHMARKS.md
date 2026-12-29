@@ -148,15 +148,66 @@ Two independent OS processes (`Process P = Prefill`, `Process D = Decode`, spawn
 
 ---
 
-## 8. Reproducing & Running on Cloud NVIDIA GPUs
+## 8. Roadmap Extensions — Linux x86_64 Benchmarks (`extensions_x86_64.json`)
+
+Raw JSON artifact: [`benchmarks/results/extensions_x86_64.json`](../benchmarks/results/extensions_x86_64.json).
+
+- **Host Hardware (Distinct from Apple M5 Pro above):** Linux x86_64 · 4-core Intel Xeon @ 2.30 GHz (AVX2/FMA/F16C) · 15 GiB RAM (No NVIDIA GPU / No Apple Metal / No physical InfiniBand NIC).
+- **Compiler & Verification:** GCC 13.3.0 (`-std=c++20 -O3 -march=native`), **8/8 standalone test suites (40/40 tests) PASS** under `debug-asan` (ASan+UBSan), `debug-tsan` (TSan, 0 data races), and `release-native`, **0 compiler warnings**.
+
+### 8.1 RDMA / UCX Transport (`UcxRdmaTransport`, Verbs Loopback Emulation)
+
+| Metric | Measured Result (Linux x86_64) | Notes |
+|---|---:|---|
+| Active Backend / Compile-Time Detection | `rdma_verbs_loopback` | `KVMESH_HAS_UCX=false`, `KVMESH_HAS_IBVERBS=false` (auto-fallback) |
+| MR Register + Deregister Latency (`10,000` ops) | **732.5 ns / op** | Full lkey/rkey + access-flag protection table |
+| Unloaded 2 MiB One-Sided `RDMA_WRITE_WITH_IMM` Latency | **p50 320.9 µs** / **p99 4,494.4 µs** | Registered MR + Send/Recv CQ poll |
+| Sustained 2 MiB Zero-Copy MR Stream (CRC off / Slicing-by-8 CRC32) | **1.31 GB/s** / **0.47 GB/s** | 128 × 2 MiB chunks over POSIX-SHM Verbs emulation |
+| 28-Layer `PipelinedTransferEngine` over `UcxRdmaTransport` (`Qwen2.5-1.5B`, 0.45 GB/s) | Bulk **141.86 ms** → Pipelined **58.57 ms** | Exposed **76.17 → 3.85 ms** (**92.10% overlap**, **-58.71% TTFT**, 0 engine changes) |
+
+### 8.2 Wire KV Quantization Kernels (4 MiB FP32 Layer, 1,048,576 Floats, `group_size=128`)
+
+| Wire Precision | Wire Bytes | Reduction | Quant (GB/s FP32) | Dequant (GB/s FP32) | Max Abs Err | RMSE | Cosine Similarity |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`FP32`** (Baseline) | 4,194,304 B | 1.00× | 5.68 | 8.85 | 0.0000 | 0.0000 | **1.000000** |
+| **`FP16`** (F16C) | 2,097,152 B | **2.00×** | **4.77** | **7.02** | 0.0071 | 0.0002 | **1.000000** |
+| **`BF16`** (AVX2) | 2,097,152 B | **2.00×** | **5.34** | **9.23** | 0.0608 | 0.0016 | **0.999999** |
+| **`FP8_E4M3`** (AVX2, group=128) | 1,081,360 B | **3.88×** | **1.94** | **6.99** | 0.5089 | 0.0229 | **0.999732** |
+
+### 8.3 Long-Context (32K–128K) Wire KV Payload Footprint
+
+| Model & Context Length | `FP32` Wire Size | `FP16` / `BF16` (**2.00×**) | `FP8_E4M3` (**3.88×**, group=128) |
+|---|---:|---:|---:|
+| `Qwen2.5-1.5B` (32K tokens, 28 layers) | 1,792.0 MiB | **896.0 MiB** | **462.0 MiB** |
+| `Qwen2.5-1.5B` (128K tokens, 28 layers) | 7,168.0 MiB | **3,584.0 MiB** | **1,848.0 MiB** |
+| `Llama-3-8B` (32K tokens, 32 layers) | 8,192.0 MiB | **4,096.0 MiB** | **2,112.0 MiB** |
+| `Llama-3-8B` (128K tokens, 32 layers) | 32,768.0 MiB | **16,384.0 MiB** | **8,448.0 MiB** |
+
+### 8.4 End-to-End Pipelined Transfer Speedup with Wire Quantization (Linux x86_64)
+
+| Benchmark Scenario | Precision | Wire Bytes | Wall Time | Effective FP32 GB/s | Speedup vs. FP32 | Cosine Sim |
+|---|---|---:|---:|---:|---:|---:|
+| **Linux TCP Loopback + CRC32** (32 MiB raw, 16 layers) | `FP32` | 32.00 MiB | 194.35 ms | 0.173 GB/s | 1.00× | 1.000000 |
+| **Linux TCP Loopback + CRC32** (32 MiB raw, 16 layers) | `FP16` | 16.00 MiB | **77.93 ms** | **0.431 GB/s** | **2.49×** | 1.000000 |
+| **Linux TCP Loopback + CRC32** (32 MiB raw, 16 layers) | `BF16` | 16.00 MiB | **51.66 ms** | **0.650 GB/s** | **3.76×** | 0.999999 |
+| **Linux TCP Loopback + CRC32** (32 MiB raw, 16 layers) | `FP8_E4M3` | **8.25 MiB** | **50.29 ms** | **0.667 GB/s** | **3.86×** | 0.999733 |
+| **1.0 GB/s RDMA Link + CRC32** (28 MiB raw, 28 layers) | `FP32` | 28.00 MiB | 134.33 ms | 0.219 GB/s | 1.00× | 1.000000 |
+| **1.0 GB/s RDMA Link + CRC32** (28 MiB raw, 28 layers) | `FP16` | 14.00 MiB | **59.03 ms** | **0.497 GB/s** | **2.28×** | 1.000000 |
+| **1.0 GB/s RDMA Link + CRC32** (28 MiB raw, 28 layers) | `BF16` | 14.00 MiB | **56.19 ms** | **0.523 GB/s** | **2.39×** | 0.999999 |
+| **1.0 GB/s RDMA Link + CRC32** (28 MiB raw, 28 layers) | `FP8_E4M3` | **7.22 MiB** | **74.51 ms** | **0.394 GB/s** | **1.80×** | 0.999729 |
+
+---
+
+## 9. Reproducing & Running on Cloud NVIDIA GPUs
 
 ```bash
-# Reproduce all M5 Pro / local native benchmarks & regenerate PNG charts:
+# Reproduce all core local benchmarks & regenerate PNG charts:
 cmake --preset release-native && cmake --build --preset release-native
 ./build/release-native/kvmesh_bench benchmarks/results
+./build/release-native/kvmesh_ext_bench benchmarks/results/extensions_x86_64.json
 python3 benchmarks/plot_benchmarks.py
 
-# Validate on 1x-4x NVIDIA GPUs (CUDA dual-stream overlap or NCCL P->D):
-python3 cloud/run_multigpu_bench.py --model llama3-8b --seq-len 4096
-torchrun --nproc_per_node=2 cloud/run_multigpu_bench.py --mode nccl --model llama3-8b --seq-len 4096
+# Validate on 1x-4x NVIDIA GPUs (CUDA dual-stream overlap or NCCL P->D; requires real NVIDIA GPUs):
+python3 cloud/run_multigpu_bench.py --model llama3-8b --seq-len 4096 --kv-precision fp8
+torchrun --nproc_per_node=2 cloud/run_multigpu_bench.py --mode nccl --model llama3-8b --seq-len 4096 --kv-precision fp8
 ```

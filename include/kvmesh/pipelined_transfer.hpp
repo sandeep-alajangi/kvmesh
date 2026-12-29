@@ -181,15 +181,20 @@ struct TransferRequestSpec {
   double ttft_budget_ms = 200.0;
   double estimated_prefill_ms = 20.0;
   TransferMode mode = TransferMode::kLayerWisePipelined;
+  WirePrecision wire_precision = WirePrecision::kFP32;
+  uint32_t quant_group_size = 128;
   std::chrono::milliseconds send_timeout = std::chrono::milliseconds(2000);
 };
 
 struct TransferExecutionReport {
   uint64_t request_id = 0;
   TransferMode mode = TransferMode::kLayerWisePipelined;
+  WirePrecision wire_precision = WirePrecision::kFP32;
   uint32_t layers_computed = 0;
   uint32_t layers_transferred = 0;
   uint64_t total_kv_bytes = 0;
+  uint64_t wire_bytes_transferred = 0;
+  double wire_compression_ratio = 1.0;
 
   double pure_prefill_ms = 0.0;
   double cumulative_transfer_ms = 0.0;
@@ -233,6 +238,7 @@ class PipelinedTransferEngine {
     std::condition_variable cv;
     uint32_t remaining = 0;
     uint32_t transferred = 0;
+    uint64_t wire_bytes_sent = 0;
     double cumulative_send_ns = 0.0;
     TransportStatus error_status = TransportStatus::kOk;
     std::atomic<bool> failed{false};
@@ -241,8 +247,12 @@ class PipelinedTransferEngine {
   struct PendingLayerJob {
     KvLayerChunkHeader meta{};
     std::vector<uint8_t> kv_payload;
+    WirePrecision wire_precision = WirePrecision::kFP32;
+    uint32_t quant_group_size = 128;
+    bool quantize_on_wire = false;
+    uint64_t accounted_bytes = 0;
     std::chrono::milliseconds timeout{2000};
-    BatchCompletion* completion = nullptr;
+    std::shared_ptr<BatchCompletion> completion;
   };
 
   void transfer_worker_loop();
@@ -275,6 +285,8 @@ struct ReceivedRequestKv {
   uint32_t expected_layers = 0;
   uint32_t received_layers = 0;
   uint64_t total_bytes = 0;
+  uint64_t wire_bytes = 0;
+  WirePrecision wire_precision = WirePrecision::kFP32;
   std::vector<std::vector<uint8_t>> layer_blobs;
   bool complete() const noexcept {
     return expected_layers > 0 && received_layers == expected_layers;
@@ -289,10 +301,13 @@ class DecodeTransferReceiver {
   // Receives layers until the specified request_id has received all its layers
   // (or timeout/error occurs). Interleaved packets belonging to other
   // concurrent request_ids are buffered cleanly rather than dropped.
+  // When `dequantize_to_f32` is true, chunks marked kChunkFlagWireQuantized are
+  // transparently dequantized back to FP32 into `out_kv.layer_blobs`.
   TransportStatus receive_request(uint64_t request_id,
                                   uint32_t expected_layers,
                                   ReceivedRequestKv& out_kv,
-                                  std::chrono::milliseconds per_chunk_timeout);
+                                  std::chrono::milliseconds per_chunk_timeout,
+                                  bool dequantize_to_f32 = false);
 
   [[nodiscard]] size_t buffered_packet_count() const noexcept { return total_buffered_; }
 

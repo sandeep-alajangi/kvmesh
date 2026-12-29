@@ -5,26 +5,36 @@ kvmesh Portable Cloud GPU Validation Script (1x-4x NVIDIA GPUs, PyTorch + NCCL).
 Validates on real NVIDIA GPU hardware (L4 / A100 / H100 / H200):
   1. Layer-wise asynchronous P->D KV transfer overlapping compute stream vs.
      dedicated DMA/NCCL transfer stream vs. bulk post-prefill copy.
-  2. Pinned host RAM (`pin_memory=True`) <-> GPU HBM PCIe Gen4/Gen5 bandwidth
-     and empirical crossover prompt length L* (prefetch vs. recompute).
+  2. Wire KV precision modes (`--kv-precision fp32|fp16|bf16|fp8`) measuring
+     interconnect byte reduction and transfer speedup for long-context prompts.
   3. Optional multi-GPU P->D peer-to-peer / NCCL `isend`/`irecv` benchmark via
      `torchrun --nproc_per_node=2 cloud/run_multigpu_bench.py --mode nccl`.
 
-Also supports `--cpu-smoke` for local dry-run verification without CUDA GPUs.
+Also supports `--mode cpu-smoke` for local dry-run verification without CUDA GPUs.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict
 
-import torch
+try:
+    import torch
+except ModuleNotFoundError:  # pragma: no cover - CPU-only host without PyTorch
+    torch = None  # type: ignore[assignment]
+
+
+PRECISION_DTYPE_BYTES = {
+    "fp32": 4,
+    "fp16": 2,
+    "bf16": 2,
+    "fp8": 1,
+}
 
 
 @dataclass(frozen=True)
@@ -35,7 +45,7 @@ class ModelKvGeometry:
     head_dim: int
     d_model: int
     active_params: float
-    dtype_bytes: int = 2  # BF16/FP16
+    dtype_bytes: int = 2  # BF16/FP16=2, FP32=4, FP8=1
 
     def bytes_per_layer(self, seq_len: int) -> int:
         return 2 * self.n_kv_heads * self.head_dim * seq_len * self.dtype_bytes
@@ -51,9 +61,39 @@ MODELS = {
 }
 
 
-def bench_cuda_pipelined_overlap(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]:
+def resolve_torch_kv_dtype(kv_precision: str):
+    """Map --kv-precision string to the matching PyTorch tensor dtype."""
+    assert torch is not None, "PyTorch is required for GPU/NCCL benchmarks"
+    if kv_precision == "fp32":
+        return torch.float32
+    if kv_precision == "fp16":
+        return torch.float16
+    if kv_precision == "bf16":
+        return torch.bfloat16
+    if kv_precision == "fp8":
+        return getattr(torch, "float8_e4m3fn", torch.uint8)
+    raise ValueError(f"Unsupported kv_precision: {kv_precision}")
+
+
+def make_kv_tensor(shape, kv_precision: str, device, empty: bool = False, pin_memory: bool = False):
+    """Allocate a KV tensor in the requested wire precision (supporting FP8 E4M3)."""
+    assert torch is not None
+    dtype = resolve_torch_kv_dtype(kv_precision)
+    if empty:
+        return torch.empty(shape, dtype=dtype, device=device, pin_memory=pin_memory)
+    if kv_precision == "fp8":
+        base = torch.randn(shape, dtype=torch.bfloat16, device=device)
+        return base.to(dtype)
+    return torch.randn(shape, dtype=dtype, device=device)
+
+
+def bench_cuda_pipelined_overlap(
+    geom: ModelKvGeometry, seq_len: int, kv_precision: str
+) -> Dict[str, Any]:
     """Compare bulk post-prefill D2D/D2H copy vs. 2-stream layer-wise overlap."""
-    assert torch.cuda.is_available(), "CUDA required for GPU overlap benchmark"
+    assert torch is not None and torch.cuda.is_available(), (
+        "PyTorch with CUDA is required for GPU overlap benchmark"
+    )
     n_gpus = torch.cuda.device_count()
     src_dev = torch.device("cuda:0")
     dst_dev = torch.device("cuda:1") if n_gpus >= 2 else torch.device("cpu")
@@ -61,17 +101,17 @@ def bench_cuda_pipelined_overlap(geom: ModelKvGeometry, seq_len: int) -> Dict[st
 
     kv_shape = (2, geom.n_kv_heads, seq_len, geom.head_dim)
     src_layers = [
-        torch.randn(kv_shape, dtype=torch.bfloat16, device=src_dev)
+        make_kv_tensor(kv_shape, kv_precision, src_dev, empty=False)
         for _ in range(geom.num_layers)
     ]
     if dst_is_gpu:
         dst_layers = [
-            torch.empty(kv_shape, dtype=torch.bfloat16, device=dst_dev)
+            make_kv_tensor(kv_shape, kv_precision, dst_dev, empty=True)
             for _ in range(geom.num_layers)
         ]
     else:
         dst_layers = [
-            torch.empty(kv_shape, dtype=torch.bfloat16, pin_memory=True)
+            make_kv_tensor(kv_shape, kv_precision, torch.device("cpu"), empty=True, pin_memory=True)
             for _ in range(geom.num_layers)
         ]
 
@@ -125,8 +165,8 @@ def bench_cuda_pipelined_overlap(geom: ModelKvGeometry, seq_len: int) -> Dict[st
     pipe_ms = (time.perf_counter() - t0) * 1e3
 
     exposed_ms = max(0.0, pipe_ms - pure_compute_ms)
-    overlap_pct = (
-        max(0.0, min(100.0, 100.0 * (1.0 - exposed_ms / max(pure_xfer_ms, 1e-6))))
+    overlap_pct = max(
+        0.0, min(100.0, 100.0 * (1.0 - exposed_ms / max(pure_xfer_ms, 1e-6)))
     )
     total_bytes = geom.total_kv_bytes(seq_len)
     xfer_gbps = (total_bytes / (pure_xfer_ms * 1e-3)) / 1e9
@@ -136,6 +176,7 @@ def bench_cuda_pipelined_overlap(geom: ModelKvGeometry, seq_len: int) -> Dict[st
         "num_gpus": n_gpus,
         "gpu_name": torch.cuda.get_device_name(0),
         "model": geom.name,
+        "kv_precision": kv_precision,
         "seq_len": seq_len,
         "total_kv_mb": round(total_bytes / (1024 * 1024), 2),
         "pure_compute_ms": round(pure_compute_ms, 3),
@@ -148,8 +189,13 @@ def bench_cuda_pipelined_overlap(geom: ModelKvGeometry, seq_len: int) -> Dict[st
     }
 
 
-def bench_nccl_disagg_p2d(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]:
+def bench_nccl_disagg_p2d(
+    geom: ModelKvGeometry, seq_len: int, kv_precision: str
+) -> Dict[str, Any]:
     """2-GPU torch.distributed NCCL layer-wise async P->D transfer validation."""
+    assert torch is not None and torch.cuda.is_available(), (
+        "PyTorch with CUDA + NCCL is required for multi-GPU NCCL benchmark"
+    )
     import torch.distributed as dist
 
     dist.init_process_group(backend="nccl")
@@ -160,11 +206,13 @@ def bench_nccl_disagg_p2d(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]
     dev = torch.device(f"cuda:{rank}")
 
     kv_shape = (2, geom.n_kv_heads, seq_len, geom.head_dim)
+    # NCCL point-to-point send/recv uses uint8 view for FP8 tensors across all PyTorch versions.
     layers = [
-        torch.randn(kv_shape, dtype=torch.bfloat16, device=dev)
-        if rank == 0
-        else torch.empty(kv_shape, dtype=torch.bfloat16, device=dev)
+        make_kv_tensor(kv_shape, kv_precision, dev, empty=(rank != 0))
         for _ in range(geom.num_layers)
+    ]
+    wire_views = [
+        t.view(torch.uint8) if kv_precision == "fp8" else t for t in layers
     ]
 
     dist.barrier()
@@ -172,9 +220,9 @@ def bench_nccl_disagg_p2d(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]
     reqs = []
     for l in range(geom.num_layers):
         if rank == 0:
-            reqs.append(dist.isend(layers[l], dst=1, tag=l))
+            reqs.append(dist.isend(wire_views[l], dst=1, tag=l))
         elif rank == 1:
-            reqs.append(dist.irecv(layers[l], src=0, tag=l))
+            reqs.append(dist.irecv(wire_views[l], src=0, tag=l))
     for r in reqs:
         r.wait()
     torch.cuda.synchronize()
@@ -187,6 +235,7 @@ def bench_nccl_disagg_p2d(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]
         "rank": rank,
         "world_size": world,
         "model": geom.name,
+        "kv_precision": kv_precision,
         "seq_len": seq_len,
         "total_kv_mb": round(total_bytes / (1024 * 1024), 2),
         "nccl_transfer_ms": round(elapsed_ms, 3),
@@ -196,24 +245,36 @@ def bench_nccl_disagg_p2d(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]
     return out
 
 
-def bench_cpu_smoke(geom: ModelKvGeometry, seq_len: int) -> Dict[str, Any]:
+def bench_cpu_smoke(
+    geom: ModelKvGeometry, seq_len: int, kv_precision: str
+) -> Dict[str, Any]:
     """Portable dry-run validation without NVIDIA GPUs."""
     kv_bytes = geom.total_kv_bytes(seq_len)
     layer_bytes = geom.bytes_per_layer(seq_len)
     t0 = time.perf_counter()
-    buf = torch.empty((layer_bytes,), dtype=torch.uint8)
-    buf.fill_(42)
+    if torch is not None:
+        buf = torch.empty((layer_bytes,), dtype=torch.uint8)
+        buf.fill_(42)
+        raw_bytes = buf.numpy().tobytes()
+        torch_ver = torch.__version__
+        cuda_avail = torch.cuda.is_available()
+    else:
+        raw_bytes = bytes([42]) * layer_bytes
+        torch_ver = "not_installed (pure-python smoke)"
+        cuda_avail = False
+
     with tempfile.TemporaryDirectory(prefix="kvmesh_cloud_smoke_") as td:
         p = Path(td) / "kv_layer0.bin"
-        p.write_bytes(buf.numpy().tobytes())
+        p.write_bytes(raw_bytes)
         rt = p.read_bytes()
         assert len(rt) == layer_bytes
     elapsed_ms = (time.perf_counter() - t0) * 1e3
     return {
         "mode": "cpu_smoke",
-        "torch_version": torch.__version__,
-        "cuda_available": torch.cuda.is_available(),
+        "torch_version": torch_ver,
+        "cuda_available": cuda_avail,
         "model": geom.name,
+        "kv_precision": kv_precision,
         "seq_len": seq_len,
         "bytes_per_layer": layer_bytes,
         "total_kv_bytes": kv_bytes,
@@ -226,22 +287,32 @@ def main() -> None:
     parser.add_argument("--model", choices=list(MODELS.keys()), default="qwen2.5-1.5b")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument(
+        "--kv-precision",
+        choices=list(PRECISION_DTYPE_BYTES.keys()),
+        default="bf16",
+        help="Wire KV precision for transfer sizing & tensor allocation (fp32|fp16|bf16|fp8)",
+    )
+    parser.add_argument(
         "--mode", choices=["auto", "cuda-overlap", "nccl", "cpu-smoke"], default="auto"
     )
     parser.add_argument("--out", type=str, default="")
     args = parser.parse_args()
 
-    geom = MODELS[args.model]
+    geom = replace(MODELS[args.model], dtype_bytes=PRECISION_DTYPE_BYTES[args.kv_precision])
     mode = args.mode
     if mode == "auto":
-        mode = "cuda-overlap" if torch.cuda.is_available() else "cpu-smoke"
+        mode = (
+            "cuda-overlap"
+            if (torch is not None and torch.cuda.is_available())
+            else "cpu-smoke"
+        )
 
     if mode == "nccl":
-        result = bench_nccl_disagg_p2d(geom, args.seq_len)
+        result = bench_nccl_disagg_p2d(geom, args.seq_len, args.kv_precision)
     elif mode == "cuda-overlap":
-        result = bench_cuda_pipelined_overlap(geom, args.seq_len)
+        result = bench_cuda_pipelined_overlap(geom, args.seq_len, args.kv_precision)
     else:
-        result = bench_cpu_smoke(geom, args.seq_len)
+        result = bench_cpu_smoke(geom, args.seq_len, args.kv_precision)
 
     payload = json.dumps(result, indent=2)
     print(payload)

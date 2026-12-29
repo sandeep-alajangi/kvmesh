@@ -497,7 +497,8 @@ TransportStatus TcpKqueueServer::start() {
 void TcpKqueueServer::notify_reactor() noexcept {
   if (wakeup_pipe_[1] >= 0) {
     const uint8_t b = 1;
-    (void)::write(wakeup_pipe_[1], &b, 1);
+    const ssize_t n = ::write(wakeup_pipe_[1], &b, 1);
+    (void)n;
   }
 }
 

@@ -38,6 +38,20 @@ inline constexpr auto kCrc32Slice8 = make_crc32_slice8_tables();
 }  // namespace
 #endif
 
+std::string_view to_string(WirePrecision precision) noexcept {
+  switch (precision) {
+    case WirePrecision::kFP32:
+      return "fp32";
+    case WirePrecision::kFP16:
+      return "fp16";
+    case WirePrecision::kBF16:
+      return "bf16";
+    case WirePrecision::kFP8_E4M3:
+      return "fp8_e4m3";
+  }
+  return "unknown";
+}
+
 std::string_view to_string(WireStatus status) noexcept {
   switch (status) {
     case WireStatus::kOk:

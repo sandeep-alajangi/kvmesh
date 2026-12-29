@@ -22,6 +22,7 @@
 #include "infercore/backend.hpp"
 #include "infercore/engine.hpp"
 #include "infercore/transformer.hpp"
+#include "kvmesh/kv_quant.hpp"
 #include "kvmesh/kv_transport.hpp"
 #include "kvmesh/wire_protocol.hpp"
 
@@ -72,6 +73,8 @@ struct DisaggJobSpec {
   std::vector<int32_t> prompt_tokens;
   int32_t max_new_tokens = 16;
   bool pipelined = true;
+  WirePrecision wire_precision = WirePrecision::kFP32;
+  uint32_t quant_group_size = kDefaultQuantGroupSize;
 };
 
 struct PrefillMetrics {
@@ -206,9 +209,14 @@ class LayerwisePrefillWorker {
     const int64_t KV = cfg.kv_dim();
     m.num_layers = static_cast<uint32_t>(L);
 
-    const size_t half_bytes = static_cast<size_t>(S * KV) * sizeof(float);
+    const size_t half_elems = static_cast<size_t>(S * KV);
+    const size_t half_bytes = half_elems * sizeof(float);
     const size_t layer_kv_bytes = 2u * half_bytes;
-    m.total_kv_bytes = static_cast<uint64_t>(L) * layer_kv_bytes;
+    const bool use_quant = (spec.wire_precision != WirePrecision::kFP32);
+    const size_t layer_wire_bytes =
+        use_quant ? quantized_wire_bytes(2u * half_elems, spec.wire_precision, spec.quant_group_size)
+                  : layer_kv_bytes;
+    m.total_kv_bytes = static_cast<uint64_t>(L) * layer_wire_bytes;
 
     infercore::ContiguousKVCache kv(cfg, S + 1);
     std::vector<float> h(static_cast<size_t>(S * H));
@@ -233,7 +241,9 @@ class LayerwisePrefillWorker {
       }
     };
 
-    // Helper: write one layer's [K | V] zero-copy directly into mmap'd POSIX SHM slot.
+    // Helper: write one layer's [K | V] zero-copy directly into mmap'd POSIX SHM slot
+    // (optionally quantizing FP32 -> FP16 / BF16 / FP8_E4M3 on the wire).
+    std::vector<float> fp8_pack_scratch;
     auto send_kv_layer_shm = [&](uint32_t layer_idx, const float* k_ptr,
                                  const float* v_ptr, double& out_send_ns) -> bool {
       const auto s0 = std::chrono::steady_clock::now();
@@ -242,11 +252,36 @@ class LayerwisePrefillWorker {
         return false;
       }
       auto dst = slot.kv_payload_buffer();
-      if (dst.size() < layer_kv_bytes) {
+      if (dst.size() < layer_wire_bytes) {
         return false;
       }
-      std::memcpy(dst.data(), k_ptr, half_bytes);
-      std::memcpy(dst.data() + half_bytes, v_ptr, half_bytes);
+
+      size_t written_bytes = 0;
+      if (!use_quant) {
+        std::memcpy(dst.data(), k_ptr, half_bytes);
+        std::memcpy(dst.data() + half_bytes, v_ptr, half_bytes);
+        written_bytes = layer_kv_bytes;
+      } else if (spec.wire_precision == WirePrecision::kFP16 ||
+                 spec.wire_precision == WirePrecision::kBF16) {
+        const size_t half_wire = quantized_wire_bytes(half_elems, spec.wire_precision);
+        const size_t w0 = quantize_kv_to_wire(std::span<const float>(k_ptr, half_elems),
+                                              spec.wire_precision, dst.subspan(0, half_wire));
+        const size_t w1 = quantize_kv_to_wire(std::span<const float>(v_ptr, half_elems),
+                                              spec.wire_precision, dst.subspan(half_wire, half_wire));
+        if (w0 != half_wire || w1 != half_wire) {
+          return false;
+        }
+        written_bytes = w0 + w1;
+      } else {
+        fp8_pack_scratch.resize(2u * half_elems);
+        std::memcpy(fp8_pack_scratch.data(), k_ptr, half_bytes);
+        std::memcpy(fp8_pack_scratch.data() + half_elems, v_ptr, half_bytes);
+        written_bytes = quantize_kv_to_wire(fp8_pack_scratch, spec.wire_precision, dst,
+                                            spec.quant_group_size);
+        if (written_bytes != layer_wire_bytes) {
+          return false;
+        }
+      }
 
       KvLayerChunkHeader hdr{};
       hdr.request_id = spec.request_id;
@@ -256,8 +291,9 @@ class LayerwisePrefillWorker {
       hdr.num_tokens = static_cast<uint32_t>(S);
       hdr.n_kv_heads = static_cast<uint16_t>(cfg.num_key_value_heads);
       hdr.head_dim = static_cast<uint16_t>(cfg.head_dim);
-      hdr.dtype_bytes = sizeof(float);  // Exact FP32 ContiguousKVCache representation
-      hdr.kv_bytes = layer_kv_bytes;
+      hdr.dtype_bytes = wire_precision_dtype_bytes(spec.wire_precision);
+      hdr.chunk_flags = make_quant_chunk_flags(spec.wire_precision, use_quant);
+      hdr.kv_bytes = written_bytes;
       hdr.emit_timestamp_ns = monotonic_ns();
 
       const bool ok = (slot.commit(hdr) == TransportStatus::kOk);
@@ -482,9 +518,11 @@ inline DecodeMetrics run_decode_job_from_shm(const infercore::AcceleratedEngine&
   const int64_t L = cfg.num_hidden_layers;
   const int64_t S = static_cast<int64_t>(spec.prompt_tokens.size());
   const int64_t KV = cfg.kv_dim();
-  const size_t half_bytes = static_cast<size_t>(S * KV) * sizeof(float);
+  const size_t half_elems = static_cast<size_t>(S * KV);
+  const size_t half_bytes = half_elems * sizeof(float);
 
   infercore::ContiguousKVCache kv(cfg, S + spec.max_new_tokens + 2);
+  std::vector<float> dequant_scratch;
   std::vector<uint8_t> seen(static_cast<size_t>(L), 0);
   int32_t first_token = -1;
   bool got_handoff = false;
@@ -511,12 +549,24 @@ inline DecodeMetrics run_decode_job_from_shm(const infercore::AcceleratedEngine&
     const auto payload = slot.kv_payload();
 
     if (hdr.request_id == spec.request_id && hdr.layer_id < static_cast<uint32_t>(L)) {
-      if (payload.size() == 2u * half_bytes && seen[hdr.layer_id] == 0) {
-        std::memcpy(kv.k_at(hdr.layer_id, 0), payload.data(), half_bytes);
-        std::memcpy(kv.v_at(hdr.layer_id, 0), payload.data() + half_bytes, half_bytes);
-        seen[hdr.layer_id] = 1;
-        dm.layers_received += 1;
-        dm.kv_bytes_received += payload.size();
+      if (seen[hdr.layer_id] == 0) {
+        const WirePrecision prec = extract_wire_precision(hdr.chunk_flags);
+        if (is_wire_quantized(hdr.chunk_flags) && prec != WirePrecision::kFP32) {
+          dequant_scratch.resize(2u * half_elems);
+          if (dequantize_kv_from_wire(payload, prec, dequant_scratch)) {
+            std::memcpy(kv.k_at(hdr.layer_id, 0), dequant_scratch.data(), half_bytes);
+            std::memcpy(kv.v_at(hdr.layer_id, 0), dequant_scratch.data() + half_elems, half_bytes);
+            seen[hdr.layer_id] = 1;
+            dm.layers_received += 1;
+            dm.kv_bytes_received += payload.size();
+          }
+        } else if (payload.size() == 2u * half_bytes) {
+          std::memcpy(kv.k_at(hdr.layer_id, 0), payload.data(), half_bytes);
+          std::memcpy(kv.v_at(hdr.layer_id, 0), payload.data() + half_bytes, half_bytes);
+          seen[hdr.layer_id] = 1;
+          dm.layers_received += 1;
+          dm.kv_bytes_received += payload.size();
+        }
       }
     } else if (hdr.request_id == spec.request_id && hdr.layer_id == static_cast<uint32_t>(L)) {
       first_token = static_cast<int32_t>(hdr.token_start);

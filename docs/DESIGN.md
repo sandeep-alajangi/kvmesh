@@ -53,11 +53,26 @@ Offset   Size   Field
   - Allocates `kq_fd_` synchronously in `start()` and joins `reactor_thread_` unconditionally in `stop()`, eliminating `std::terminate()` on early reactor exit.
   - **True End-to-End TCP Backpressure:** When `recv_queue_.size() >= max_recv_queue`, the reactor disables `EVFILT_READ` on all client sockets (letting kernel TCP receive windows close naturally). When `recv_chunk()` drains the queue to `<= max_recv_queue / 2`, it wakes the reactor via the self-pipe, re-enables `EVFILT_READ`, and immediately drains any complete frames already buffered in user-space `conn.rx_buf` before returning to `kevent()`.
 
+### 2.3 `UcxRdmaTransport` — RDMA / UCX `IKvTransport` Backend (`rdma_transport.hpp`)
+- **Compile-Time Native Detection + Zero-NIC Loopback Emulation:** CMake auto-detects OpenUCX (`libucp`, `KVMESH_HAS_UCX`) and InfiniBand/RoCEv2 Verbs (`libibverbs`, `KVMESH_HAS_IBVERBS`). On hosts without physical RDMA HCAs, `UcxRdmaTransport` cleanly falls back to `RdmaBackendKind::kLoopbackEmulation` backed by a 4 KiB-control-page + 64B-aligned POSIX-SHM/mmap remote arena, executing the exact same protection-domain and Verbs state machine so `PipelinedTransferEngine` runs unchanged.
+- **Memory Region & Protection Domain Invariants:**
+  - `register_rdma_mr(ptr, size, access_flags)` registers local buffers with distinct `lkey`/`rkey` pairs and explicit permission masks (`kRdmaAccessLocalWrite | kRdmaAccessRemoteWrite | kRdmaAccessRemoteRead`).
+  - `export_recv_ring_descriptor()` / `connect_remote_descriptor()` serialize a 48-byte little-endian `RdmaRemoteDescriptor` (`remote_addr`, `region_id`, `size_bytes`, `rkey`, `access_flags`, `qp_num`, ring geometry) exchanged over the control plane (`MessageType::kRdmaRkeyExchange`).
+  - Every `post_rdma_write()` / `post_rdma_read()` enforces overflow-safe local & remote bounds, `lkey`/`rkey` validity, and access-flag permissions, posting Verbs-faithful `RdmaWorkCompletion` statuses (`kSuccess`, `kLocLenErr`, `kLocProtErr`, `kRemAccessErr`, `kInvalidMr`, `kWrFlushErr`) to the Send CQ without touching remote memory on failure.
+- **One-Sided PUT + Immediate Completion Semantics:** `send_chunk()` / `send_registered_chunk()` detect caller-registered MRs for true zero-copy one-sided `RDMA_WRITE` of the KV payload followed by a sealing `RDMA_WRITE_WITH_IMM` carrying the slot index to the remote lock-free `imm_ring` Receive CQ, then advance `write_seq` with `memory_order_release`.
+
 ---
 
-## 3. Layer-Wise Pipelined P→D Transfer (`PipelinedTransferEngine`)
+## 3. Layer-Wise Pipelined P→D Transfer (`PipelinedTransferEngine`) & Wire KV Quantization (`kv_quant.hpp`)
 
 - **Asynchronous Overlap Pipeline:** Maintains a dedicated background transfer worker thread and a bounded **reusable payload buffer pool** (eliminating steady-state per-layer `malloc`/`free` churn). As the prefill thread finishes layer $l$, it enqueues `(KvLayerChunkHeader, buffer)` and immediately starts computing layer $l+1$.
+- **TSan-Safe `BatchCompletion` Lifecycle:** Each request batch uses `std::shared_ptr<BatchCompletion>` and notifies `completion->cv.notify_one()` while holding `completion->mu`, eliminating stack-teardown use-after-destroy races on `pthread_cond_destroy` vs. `pthread_cond_signal`.
+- **Wire KV Quantization (`WirePrecision::kFP32 | kFP16 | kBF16 | kFP8_E4M3`):**
+  - Backward-compatible `KvLayerChunkHeader::chunk_flags` encodes `WirePrecision` (bits `[0..2]`) and `kChunkFlagWireQuantized` (bit 3).
+  - **FP16 (IEEE-754 binary16):** F16C `_mm256_cvtps_ph` / `_mm256_cvtph_ps` + exact scalar RNE fallback saturating finite/Inf outliers cleanly to `±65504.0` (**2.00×** wire reduction).
+  - **BF16:** AVX2 vectorized RNE rounding + 16-bit shift dequantization (**2.00×** wire reduction).
+  - **FP8 E4M3FN (OCP 1-4-3, bias=7, max=448.0):** Per-head/per-block symmetric quantization (`group_size = 128` matching `head_dim = 128`) with a 16B `KFP8` header + FP32 block scales + branchless bit-exact AVX2 E4M3 encoder and 256-entry `constexpr` LUT dequantizer (**3.88×** wire reduction, cutting 128K `Llama-3-8B` KV from **32.0 GiB → 8.25 GiB**).
+  - Quantization executes on `PipelinedTransferEngine`'s background transfer thread (overlapping compute + quantization + wire DMA) and also inside `LayerwisePrefillWorker`, with transparent decode-side dequantization in `DecodeTransferReceiver(..., dequantize_to_f32=true)` and `run_decode_job_from_shm()`.
 - **Early Abort & Accurate EWMA:** If any layer transfer fails, `BatchCompletion::failed` stops submitting remaining layers early, and `TransferBackpressureMonitor::on_complete(..., ok=false)` decrements pending bytes without polluting `ewma_link_gbps_` or `total_chunks_transferred_`.
 - **Interleaved Multi-Request Reassembly (`DecodeTransferReceiver`):** Buffers interleaved chunks belonging to concurrent `request_id`s in a bounded per-request `deque` map (rather than dropping them) and tracks per-layer presence with a `std::vector<uint8_t> seen` bitmap (handling zero-byte metadata chunks cleanly).
 

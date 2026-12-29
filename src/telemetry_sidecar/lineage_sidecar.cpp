@@ -203,7 +203,8 @@ void LineageSidecarCollector::stop() {
   running_.store(false, std::memory_order_release);
   if (wakeup_pipe_[1] >= 0) {
     const uint8_t b = 1;
-    (void)::write(wakeup_pipe_[1], &b, 1);
+    const ssize_t n = ::write(wakeup_pipe_[1], &b, 1);
+    (void)n;
   }
   // Always join unconditionally so even if reactor_loop() exited early we
   // never trigger std::terminate() from ~std::thread().

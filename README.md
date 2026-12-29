@@ -78,15 +78,16 @@ Requires **CMake ≥ 3.24**, **Ninja**, and a **C++20 compiler** (Apple Clang 16
 git clone https://github.com/sandeep-alajangi/kvmesh.git
 cd kvmesh
 
-# 1. Build & run all 32 unit, concurrency, and chaos tests under AddressSanitizer + UBSan
+# 1. Build & run all 40 unit, concurrency, RDMA, quantization, and chaos tests under AddressSanitizer + UBSan
 cmake --preset debug-asan && cmake --build --preset debug-asan && ctest --preset debug-asan --output-on-failure
 
 # 2. Verify zero data races under ThreadSanitizer
 cmake --preset debug-tsan && cmake --build --preset debug-tsan && ctest --preset debug-tsan --output-on-failure
 
-# 3. Build release-native (-O3 -mcpu=native) and reproduce all local benchmarks + Perfetto trace
+# 3. Build release-native (-O3 -mcpu=native on ARM64 / -O3 -march=native on x86_64) and reproduce benchmarks
 cmake --preset release-native && cmake --build --preset release-native
 ./build/release-native/kvmesh_bench benchmarks/results
+./build/release-native/kvmesh_ext_bench benchmarks/results/extensions_x86_64.json
 ```
 
 ### Real Two-Process `kvmesh` ↔ `infercore` E2E Demo (Optional)
@@ -102,13 +103,13 @@ cmake --preset release-e2e-infercore && cmake --build --preset release-e2e-infer
 ```
 
 ### Portable Cloud GPU Validation (1×–4× NVIDIA GPUs)
-Validate CUDA dual-stream P→D overlap (`compute_stream` vs. `copy_stream`) or multi-GPU NCCL `isend`/`irecv` on any cloud NVIDIA host:
+Validate CUDA dual-stream P→D overlap (`compute_stream` vs. `copy_stream`), wire KV precision (`--kv-precision fp32|fp16|bf16|fp8`), or multi-GPU NCCL `isend`/`irecv` on any cloud NVIDIA host:
 ```bash
 # Single/Multi-GPU CUDA dual-stream overlap (or auto CPU smoke test without CUDA)
-python3 cloud/run_multigpu_bench.py --model qwen2.5-1.5b --seq-len 2048
+python3 cloud/run_multigpu_bench.py --model qwen2.5-1.5b --seq-len 2048 --kv-precision bf16
 
-# 2-GPU NCCL disaggregated P -> D transfer benchmark
-torchrun --nproc_per_node=2 cloud/run_multigpu_bench.py --mode nccl --model llama3-8b --seq-len 4096
+# 2-GPU NCCL disaggregated P -> D transfer benchmark (with optional FP8 wire KV)
+torchrun --nproc_per_node=2 cloud/run_multigpu_bench.py --mode nccl --model llama3-8b --seq-len 4096 --kv-precision fp8
 ```
 
 ---
@@ -120,9 +121,9 @@ This repository was engineered in incremental, self-contained milestones so you 
 1. **Physics & Mathematical Foundations** → [`docs/FIRST_PRINCIPLES.md`](docs/FIRST_PRINCIPLES.md)
    - Prefill vs. decode roofline physics, GQA KV sizing, pipelined overlap bounds, straggler-proof routing utility, quadratic prefetch-vs-recompute crossover $L^*$, and Goodput-per-GPU-\$ control theory.
 2. **System Architecture & Invariants** → [`docs/DESIGN.md`](docs/DESIGN.md)
-   - Wire protocol, POSIX SHM `ready` release/acquire protocol, `kqueue` backpressure state machine, causal radix tree invalidation, generation-guarded NVMe ABA protection, and out-of-process `AF_UNIX` sidecar.
+   - Wire protocol, POSIX SHM `ready` release/acquire protocol, `kqueue` backpressure state machine, RDMA / UCX one-sided PUT & Verbs loopback emulation, FP16/BF16/FP8 E4M3 wire KV quantization, causal radix tree invalidation, generation-guarded NVMe ABA protection, and out-of-process `AF_UNIX` sidecar.
 3. **Reproducible Benchmarks & Methodology** → [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
-   - Full raw measurements from [`benchmarks/results/summary.json`](benchmarks/results/summary.json), Perfetto trace walkthrough ([`benchmarks/results/kvmesh_trace.json`](benchmarks/results/kvmesh_trace.json)), and cloud GPU validation instructions.
+   - Full raw measurements from [`benchmarks/results/summary.json`](benchmarks/results/summary.json) (Apple M5 Pro), [`benchmarks/results/extensions_x86_64.json`](benchmarks/results/extensions_x86_64.json) (Linux x86_64 RDMA & wire KV quantization), Perfetto trace walkthrough ([`benchmarks/results/kvmesh_trace.json`](benchmarks/results/kvmesh_trace.json)), and cloud GPU validation instructions.
 4. **Staff / Principal Interview Deep-Dive Q&A** → [`docs/DEEP_DIVE_QA.md`](docs/DEEP_DIVE_QA.md)
    - 12 hard systems questions covering real concurrency bugs, failure modes, and trade-offs encountered while building and auditing `kvmesh`.
 5. **Blog Walkthrough** → [Building `kvmesh` From First Principles](https://sandeep-alajangi.github.io/posts/kvmesh-disaggregated-serving-fabric.html)
@@ -139,26 +140,35 @@ This repository was engineered in incremental, self-contained milestones so you 
 | **Review Hardening** | Commit `cc6712d` | Independent cross-model concurrency audit resolving NVMe ABA overwrite, ARM64 SHM init ordering, causal radix holes, and TCP flow control |
 | **M6 — Sim, Chaos & Bench** | [`cluster_sim.cpp`](src/sim/cluster_sim.cpp), [`chaos_harness.cpp`](src/chaos/chaos_harness.cpp), [`infercore_adapter.hpp`](src/worker/infercore_adapter.hpp), [`kvmesh_bench.cpp`](benchmarks/kvmesh_bench.cpp) | 256-GPU roofline simulator, live worker-kill zero-loss failover, 3× straggler chaos, `infercore` worker ABI, native benchmarks |
 | **M7 — Live 2-Process E2E** | [`infercore_disagg_runner.hpp`](src/worker/infercore_disagg_runner.hpp), [`kvmesh_e2e_disagg.cpp`](benchmarks/kvmesh_e2e_disagg.cpp), [`test_e2e_disagg.cpp`](tests/test_e2e_disagg.cpp) | Real two-process (`fork()`) `Qwen2.5-1.5B-Instruct` layer-wise P→D SHM KV streaming with `0.0000` logit diff & 16/16 exact tokens |
+| **M8 — RDMA/UCX & Wire Quant** | [`rdma_transport.hpp`](include/kvmesh/rdma_transport.hpp), [`rdma_transport.cpp`](src/transfer/rdma_transport.cpp), [`kv_quant.hpp`](include/kvmesh/kv_quant.hpp), [`kv_quant.cpp`](src/transfer/kv_quant.cpp), [`kvmesh_ext_bench.cpp`](benchmarks/kvmesh_ext_bench.cpp) | Compile-time `libucp`/`libibverbs` RDMA backend + POSIX-SHM Verbs loopback emulation, MR/rkey/bounds protection, F16C/AVX2 FP16/BF16/FP8 E4M3 wire KV quantization |
 
 ---
 
-## Current Status & Roadmap (Next Steps)
+## Roadmap Extensions — Measured on Linux x86_64
 
-- **Completed & Verified (Local Apple M5 Pro, 18 cores, 48 GB RAM):**
-  - All 6 core milestones + independent cross-model concurrency audit (`cc6712d`) + real two-process `kvmesh` ↔ `infercore` `Qwen2.5-1.5B-Instruct` E2E serving demo & benchmark (`benchmarks/results/e2e_infercore_disagg.json`).
-  - **100% pass across all 7 test suites (33 tests)** under `debug-asan` / `debug-asan-e2e` (ASan+UBSan), `debug-tsan` / `debug-tsan-e2e` (TSan), and `release-native` / `release-e2e-infercore` (`-O3 -mcpu=native`), zero compiler warnings, zero clean-room violations.
-- **Exact Low-RAM Mac Verification Commands (works on 8–16 GB RAM Macs without downloading 3 GB weights):**
-  ```bash
-  cmake --preset debug-asan && cmake --build --preset debug-asan && ctest --preset debug-asan --output-on-failure
-  cmake --preset debug-tsan && cmake --build --preset debug-tsan && ctest --preset debug-tsan --output-on-failure
-  cmake --preset release-native && cmake --build --preset release-native && ./build/release-native/kvmesh_bench benchmarks/results
-  # Optional synthetic 2-process E2E test (when sibling ../infercore exists; < 50 MB RAM):
-  cmake --preset debug-asan-e2e && cmake --build --preset debug-asan-e2e --target test_e2e_disagg && ctest --preset debug-asan-e2e -R test_e2e_disagg --verbose
-  ```
-- **Next Steps (Cloud Multi-GPU Hardware Validation & Extensions):**
-  1. **Multi-GPU NVIDIA NCCL / CUDA Stream Validation:** Run `torchrun --nproc_per_node=2 cloud/run_multigpu_bench.py --mode nccl --model llama3-8b --seq-len 4096` on a 2×–4× L4/A100/H100 node to record real NVLink / PCIe P2P overlap and NCCL P→D GB/s alongside our M5 Pro results.
-  2. **RDMA / UCX `IKvTransport` Backend:** Plug `ucp_put_nbx` / `ibv_post_send` behind `IKvTransport::register_memory_region` for cross-node InfiniBand/RoCEv2 KV transfer without changing `PipelinedTransferEngine`.
-  3. **FP16/FP8 Wire KV Quantization:** Quantize streamed FP32 KV tensors to BF16/FP8 on the wire inside `LayerwisePrefillWorker` to halve/quarter interconnect bytes for 32K–128K context prompts.
+Measured directly with `release-native` (`-O3 -march=native`) on **Linux x86_64 · 4-core Intel Xeon @ 2.30 GHz (AVX2/FMA/F16C) · 15 GiB RAM (No GPU)** in [`benchmarks/results/extensions_x86_64.json`](benchmarks/results/extensions_x86_64.json) (existing Apple M5 Pro baseline results above remain untouched):
+
+| Extension | Metric (Linux x86_64 · 4-core Xeon @ 2.30 GHz) | Real Measured Result | Notes |
+|---|---|---:|---|
+| **RDMA / UCX Transport** (`UcxRdmaTransport`) | Unloaded 2 MiB one-sided `RDMA_WRITE_WITH_IMM` p50 / MR reg+dereg | **320.9 µs** / **732.5 ns** | Verbs loopback emulation (`KVMESH_HAS_UCX`/`KVMESH_HAS_IBVERBS` auto-detected) |
+| **RDMA + `PipelinedTransferEngine`** | 28-layer overlap / TTFT reduction (`Qwen2.5-1.5B`, 0.45 GB/s link) | **92.10%** / **-58.71%** | Exposed transfer cut **76.17 ms → 3.85 ms** with zero engine changes |
+| **Wire KV Quant — FP16 (F16C)** | Wire reduction / quant & dequant / cosine sim | **2.00×** / **4.77 & 7.02 GB/s** / **1.000000** | `max_abs_err = 0.0071`; **2.49× faster** TCP loopback E2E (`194.3 → 77.9 ms`) |
+| **Wire KV Quant — BF16 (AVX2)** | Wire reduction / quant & dequant / cosine sim | **2.00×** / **5.34 & 9.23 GB/s** / **0.999999** | `max_abs_err = 0.0608`; **3.76× faster** TCP loopback E2E (`194.3 → 51.7 ms`) |
+| **Wire KV Quant — FP8 E4M3 (AVX2)** | Wire reduction (group=128) / quant & dequant / cosine sim | **3.88×** / **1.94 & 6.99 GB/s** / **0.999732** | 32K–128K `Llama-3-8B` KV cut **32.0 GiB → 8.25 GiB**; **3.86× faster** TCP E2E (`194.3 → 50.3 ms`) |
+
+---
+
+## Current Status & Roadmap
+
+- **Completed & Verified (Apple M5 Pro, 18 cores, 48 GB RAM, macOS arm64):**
+  - Core milestones M1–M7 + independent cross-model concurrency audit (`cc6712d`) + real two-process `kvmesh` ↔ `infercore` `Qwen2.5-1.5B-Instruct` E2E serving demo & benchmark (`benchmarks/results/e2e_infercore_disagg.json`).
+- **Completed & Verified (Linux x86_64 · 4-core Intel Xeon @ 2.30 GHz · 15 GiB RAM, GCC 13.3):**
+  - **Roadmap Extension #2 — RDMA / UCX `IKvTransport` Backend (`UcxRdmaTransport`):** Implemented with compile-time `libucp` (`KVMESH_HAS_UCX`) & `libibverbs` (`KVMESH_HAS_IBVERBS`) detection, explicit control-plane `rkey` descriptor exchange (`MessageType::kRdmaRkeyExchange`), MR registration/lkey/rkey/access-flag/bounds enforcement, one-sided `RDMA_WRITE` / `RDMA_WRITE_WITH_IMM` / `RDMA_READ`, Send/Recv Completion Queues, and a faithful POSIX-SHM/mmap Verbs loopback emulation mode running `PipelinedTransferEngine` with zero changes.
+  - **Roadmap Extension #3 — FP16 / BF16 / FP8 E4M3 Wire KV Quantization (`WirePrecision`):** Implemented with F16C FP16, AVX2 BF16, and branchless bit-exact AVX2 OCP FP8 E4M3FN per-head/per-block symmetric quantization inside `PipelinedTransferEngine`, `DecodeTransferReceiver`, and `LayerwisePrefillWorker`, achieving exact **2.00×** (FP16/BF16) and **3.88×** (FP8 E4M3, group=128) wire reduction and up to **3.86×** faster CRC32-verified TCP transfer.
+  - **Linux Portability & Concurrency Hardening:** Fixed a real ThreadSanitizer `BatchCompletion` condition-variable destroy-vs-signal race in `PipelinedTransferEngine`, fixed a multi-thread startup barrier in `run_worker_kill_migration_chaos`, and switched x86_64 `release-native` to `-march=native` (0 warnings across `debug-asan`, `debug-tsan`, and `release-native`).
+  - **100% pass across all 8 standalone test suites (40 tests)** under `debug-asan` (ASan+UBSan), `debug-tsan` (TSan, 0 data races), and `release-native` (`-O3 -march=native`), 0 compiler warnings.
+- **Remaining Hardware-Gated Validation:**
+  - **Cloud Multi-GPU NVIDIA NCCL / NVLink Validation:** `cloud/run_multigpu_bench.py` is audited, syntax-verified, enhanced with `--kv-precision fp32|fp16|bf16|fp8`, and verified in `--mode cpu-smoke` (`Llama-3-8B`, `seq_len=4096`, `fp8`, PyTorch 2.16.0+cpu). Live multi-GPU NVLink / PCIe P2P / NCCL execution still requires a physical 2×–4× NVIDIA GPU node (L4/A100/H100), and live hardware InfiniBand/RoCEv2 Verbs/UCX execution requires a physical RDMA-capable cluster (`libucp` / `libibverbs` + HCA NICs).
 
 ---
 

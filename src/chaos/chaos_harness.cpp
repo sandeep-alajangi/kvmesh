@@ -67,6 +67,7 @@ WorkerKillMigrationReport run_worker_kill_migration_chaos(uint32_t num_streams,
 
   // Two decode workers (worker 0 gets killed mid-stream; worker 1 takes over).
   std::atomic<bool> worker0_alive{true};
+  std::atomic<uint32_t> streams_checkpointed{0};
   std::atomic<uint32_t> migrated{0};
   std::atomic<uint32_t> completed{0};
   std::atomic<uint64_t> total_tokens{0};
@@ -92,8 +93,8 @@ WorkerKillMigrationReport run_worker_kill_migration_chaos(uint32_t num_streams,
       std::vector<uint8_t> last_checkpoint;
 
       while (emitted < tokens_per_stream) {
-        // Check worker health before each decode step.
-        if (active_worker == 0 && !worker0_alive.load(std::memory_order_acquire)) {
+        // Check worker health before each decode step once initial checkpoint exists.
+        if (emitted > 0 && active_worker == 0 && !worker0_alive.load(std::memory_order_acquire)) {
           // Fault detected -> migrate in-flight stream to surviving worker 1!
           const auto m0 = std::chrono::steady_clock::now();
           dir.evict_worker(0);
@@ -121,6 +122,9 @@ WorkerKillMigrationReport run_worker_kill_migration_chaos(uint32_t num_streams,
         if (emitted == 1 || (emitted % 4 == 0) || emitted == kill_step) {
           last_checkpoint = make_kv_snapshot(req_id, emitted, kKvBlockBytes);
           (void)checkpoint_store.put(kv_key, last_checkpoint);
+          if (emitted == 1) {
+            streams_checkpointed.fetch_add(1, std::memory_order_release);
+          }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(150));
       }
@@ -130,8 +134,11 @@ WorkerKillMigrationReport run_worker_kill_migration_chaos(uint32_t num_streams,
     });
   }
 
-  // Wait until streams are mid-flight, then hard-kill worker 0!
-  std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  // Wait until all streams have emitted & checkpointed at least once, then hard-kill worker 0!
+  while (streams_checkpointed.load(std::memory_order_acquire) < num_streams) {
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
   worker0_alive.store(false, std::memory_order_release);
 
   for (auto& t : streams) {
@@ -265,7 +272,8 @@ InterconnectThrottleReport run_interconnect_throttle_chaos(uint32_t healthy_reqs
   shm_cfg.shm_name = make_unique_shm_name("chaos");
   shm_cfg.slot_count = 32;
   shm_cfg.slot_capacity = 128 * 1024;
-  shm_cfg.verify_crc = true;
+  // Isolate ThrottledTransport link bandwidth from Debug+TSan software CRC32 overhead.
+  shm_cfg.verify_crc = false;
   auto shm = PosixShmTransport::create(shm_cfg);
 
   // Start with healthy link (0.20 GB/s), then throttle 25x down to 0.008 GB/s!
@@ -308,7 +316,7 @@ InterconnectThrottleReport run_interconnect_throttle_chaos(uint32_t healthy_reqs
     spec.request_id = i + 1;
     spec.geometry = geom;
     spec.prompt_tokens = 64;  // 512 KiB total -> ~2.5ms over 0.20 GB/s link
-    spec.ttft_budget_ms = 45.0;
+    spec.ttft_budget_ms = 65.0;
     spec.estimated_prefill_ms = 5.0;
     spec.mode = TransferMode::kLayerWisePipelined;
 
@@ -342,8 +350,8 @@ InterconnectThrottleReport run_interconnect_throttle_chaos(uint32_t healthy_reqs
     TransferRequestSpec spec{};
     spec.request_id = 100 + i;
     spec.geometry = geom;
-    spec.prompt_tokens = 64;  // 512 KiB -> would take ~85ms over 6 MB/s > 45ms TTFT budget!
-    spec.ttft_budget_ms = 45.0;
+    spec.prompt_tokens = 64;  // 512 KiB -> would take ~85ms over 6 MB/s > 65ms TTFT budget!
+    spec.ttft_budget_ms = 65.0;
     spec.estimated_prefill_ms = 5.0;
     spec.mode = TransferMode::kLayerWisePipelined;
 

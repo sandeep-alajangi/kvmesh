@@ -30,6 +30,7 @@ enum class MessageType : uint8_t {
   kControlBackpressure = 4,
   kHeartbeat = 5,
   kMigrationTransfer = 6,
+  kRdmaRkeyExchange = 7,
 };
 
 enum FrameFlags : uint8_t {
@@ -39,6 +40,55 @@ enum FrameFlags : uint8_t {
   kFrameFlagFinalLayer = 0x04,
   kFrameFlagFallbackColocated = 0x08,
 };
+
+enum class WirePrecision : uint8_t {
+  kFP32 = 0,
+  kFP16 = 1,
+  kBF16 = 2,
+  kFP8_E4M3 = 3,
+};
+
+std::string_view to_string(WirePrecision precision) noexcept;
+
+[[nodiscard]] constexpr uint16_t wire_precision_dtype_bytes(WirePrecision precision) noexcept {
+  switch (precision) {
+    case WirePrecision::kFP32:
+      return 4u;
+    case WirePrecision::kFP16:
+    case WirePrecision::kBF16:
+      return 2u;
+    case WirePrecision::kFP8_E4M3:
+      return 1u;
+  }
+  return 4u;
+}
+
+// Bitfield layout inside KvLayerChunkHeader::chunk_flags (backward-compatible;
+// legacy chunks have chunk_flags == 0).
+enum ChunkFlags : uint16_t {
+  kChunkFlagNone = 0x0000u,
+  kChunkFlagPrecisionMask = 0x0007u,    // Bits [0..2]: WirePrecision
+  kChunkFlagWireQuantized = 0x0008u,    // Bit 3: payload quantized from FP32 on wire
+};
+
+[[nodiscard]] constexpr uint16_t make_quant_chunk_flags(WirePrecision precision,
+                                                        bool wire_quantized) noexcept {
+  return static_cast<uint16_t>(
+      (static_cast<uint16_t>(precision) & kChunkFlagPrecisionMask) |
+      (wire_quantized ? kChunkFlagWireQuantized : kChunkFlagNone));
+}
+
+[[nodiscard]] constexpr WirePrecision extract_wire_precision(uint16_t chunk_flags) noexcept {
+  const uint8_t bits = static_cast<uint8_t>(chunk_flags & kChunkFlagPrecisionMask);
+  if (bits <= static_cast<uint8_t>(WirePrecision::kFP8_E4M3)) {
+    return static_cast<WirePrecision>(bits);
+  }
+  return WirePrecision::kFP32;
+}
+
+[[nodiscard]] constexpr bool is_wire_quantized(uint16_t chunk_flags) noexcept {
+  return (chunk_flags & kChunkFlagWireQuantized) != 0u;
+}
 
 enum class WireStatus : uint8_t {
   kOk = 0,

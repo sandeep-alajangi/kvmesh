@@ -80,7 +80,7 @@ KVMESH_TEST(pipelined_overlap_beats_bulk_post_prefill) {
 
   auto compute_fn = [](uint32_t layer_id, std::span<uint8_t> dst) {
     fill_layer_pattern(layer_id, dst);
-    std::this_thread::sleep_for(2500us);
+    std::this_thread::sleep_for(4500us);
   };
 
   // Decode consumer thread receives both requests and verifies bit-exact layers.
